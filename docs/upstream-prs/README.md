@@ -20,16 +20,24 @@ The work is **planned for upstream contribution**, not as a permanent fork. The 
 
 The work is split into eight focused PRs, in dependency order. Each is small enough to review individually. Bigger PRs sit on top of merged smaller PRs so they can land incrementally without one big-bang review.
 
-| # | Topic | Size | Depends on | Draft |
-|---|-------|------|------------|-------|
-| 01 | `/ASCIIHexDecode` filter | tiny (~10 LOC) | — | [`01-asciihex-decode.md`](01-asciihex-decode.md) |
-| 02 | `/RunLengthDecode` filter | tiny (~20 LOC) | — | [`02-runlength-decode.md`](02-runlength-decode.md) |
-| 03 | `/ASCII85Decode` filter | small (~30 LOC) | — | [`03-ascii85-decode.md`](03-ascii85-decode.md) |
-| 04 | `/LZWDecode` filter + PNG-predictor refactor | medium (~80 LOC + helper extract) | — | [`04-lzw-decode.md`](04-lzw-decode.md) |
-| 05 | Filter chaining (`/Filter` array form) | small refactor (dispatch) | 01–04 | [`05-filter-chaining.md`](05-filter-chaining.md) |
-| 06 | ToUnicode CMap parser + font encoding resolver | large (~500 LOC) | 05 | [`06-tounicode-cmap.md`](06-tounicode-cmap.md) |
-| 07 | TJ kerning-array flattening helper | small (~80 LOC) | 05 | [`07-tj-flattening.md`](07-tj-flattening.md) |
-| 08 | `PDFDoc::replaceTextInDocument()` flagship API | large (composition) | 01–07 | [`08-text-replacement-api.md`](08-text-replacement-api.md) |
+Each feature has its own directory containing:
+
+- `issue.md` — outward-facing draft to post on `dealfonso/sapp`. Frontmatter records `Posted at:` once the issue is live.
+- `proposal.md` — what + why (inward-facing).
+- `design.md` — decisions, alternatives, risks.
+- `spec.md` — normative requirements with scenarios (REQ-NN format).
+- `tasks.md` — work breakdown.
+
+| # | Topic | Size | Depends on | Directory |
+|---|-------|------|------------|-----------|
+| 01 | `/ASCIIHexDecode` filter | tiny (~10 LOC) | — | [`01-asciihex-decode/`](01-asciihex-decode/) |
+| 02 | `/RunLengthDecode` filter | tiny (~20 LOC) | — | [`02-runlength-decode/`](02-runlength-decode/) |
+| 03 | `/ASCII85Decode` filter | small (~30 LOC) | — | [`03-ascii85-decode/`](03-ascii85-decode/) |
+| 04 | `/LZWDecode` filter + PNG-predictor refactor | medium (~80 LOC + helper extract) | — | [`04-lzw-decode/`](04-lzw-decode/) |
+| 05 | Filter chaining (`/Filter` array form) | small refactor (dispatch) | 01–04 | [`05-filter-chaining/`](05-filter-chaining/) |
+| 06 | ToUnicode CMap parser + font encoding resolver | large (~500 LOC) | 05 | [`06-tounicode-cmap/`](06-tounicode-cmap/) |
+| 07 | TJ kerning-array flattening helper | small (~80 LOC) | — | [`07-tj-flattening/`](07-tj-flattening/) |
+| 08 | `PDFDoc::replaceTextInDocument()` flagship API | large (composition) | 01–07 | [`08-text-replacement-api/`](08-text-replacement-api/) |
 
 ## Workflow
 
