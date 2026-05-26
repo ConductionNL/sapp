@@ -764,6 +764,117 @@ class PDFDoc extends Buffer {
     }
 
     /**
+     * Replace literal byte sequences in this document's content streams.
+     *
+     * **This is the proof-of-concept implementation** for the
+     * text-replacement feature being staged for upstream contribution on
+     * `work/text-replacement` (see `docs/upstream-prs/08-text-replacement-api/`
+     * for the eventual upstream-ready API).
+     *
+     * PoC scope (locked in the consumer change `pdf-anonymisation`,
+     * design.md §D4):
+     *
+     *   - `/FlateDecode`-encoded streams only. Other filters (LZW /
+     *     ASCII85 / ASCIIHex / RunLength) + chaining come with the
+     *     upstream PRs #01-#05 in `docs/upstream-prs/`.
+     *   - **Byte-level literal match** in the decoded stream. No font-
+     *     encoding resolution (Identity-H / ToUnicode CMap) — upstream
+     *     PR #06.
+     *   - **No TJ kerning-array flattening** — works on streams whose
+     *     needle lives inside a single `Tj` operator. Upstream PR #07
+     *     adds TJ flattening.
+     *   - **No font switch**. The placeholder is emitted in whatever
+     *     font is active at the match position. Works when the active
+     *     font's encoding can render the placeholder's bytes (e.g.
+     *     `/WinAnsiEncoding` with placeholder `[PERSON: 7]`). Upstream
+     *     PR #08 adds the Helvetica fallback for subset fonts.
+     *
+     * The PoC's purpose is to prove the decode → match → replace →
+     * re-encode → rebuild-xref pipeline produces a valid output PDF
+     * that downstream consumers (smalot/pdfparser) can re-extract
+     * cleanly. The polished public API + upstream-bound generic
+     * primitives ship after upstream merges accept the foundation
+     * work in PRs #01-#07.
+     *
+     * @param array<string, string> $substitutions Literal byte
+     *                                             sequences to replace.
+     *                                             Keys are needles,
+     *                                             values are placeholders.
+     *                                             Both MUST be representable
+     *                                             in the active fonts'
+     *                                             encodings (PoC assumes
+     *                                             WinAnsi-equivalent ASCII).
+     *
+     * @return array Diagnostic surface:
+     *               - `streams_scanned` (int): total FlateDecode streams visited
+     *               - `streams_modified` (int): how many had at least one match
+     *               - `replacements_per_needle` (array<string, int>): per-key counts
+     *               - `unmatched_needles` (string[]): keys with zero matches across the document
+     */
+    public function replaceTextInDocument(array $substitutions): array {
+        $stats = [
+            'streams_scanned'         => 0,
+            'streams_modified'        => 0,
+            'replacements_per_needle' => array_fill_keys(array_keys($substitutions), 0),
+            'unmatched_needles'       => [],
+        ];
+
+        foreach ($this->get_object_iterator() as $oid => $obj) {
+            $value = $obj->get_value();
+            if (!isset($value['Filter'])) continue;
+
+            // PoC scope: FlateDecode only. The chained-filter dispatch (PR #05)
+            // is what eventually lets us walk every text-relevant stream.
+            $filter = (string) $value['Filter'];
+            if ($filter !== '/FlateDecode') continue;
+
+            // Skip non-content streams (font subsets, XObjects without text,
+            // image-bearing streams). Cheap heuristic: a content stream contains
+            // a BT/ET pair. False positives are harmless (we'd just str_replace
+            // bytes that don't match anything).
+            $decoded = $obj->get_stream(false);
+            if ($decoded === false) continue;
+            if (strpos($decoded, 'BT') === false) continue;
+
+            $stats['streams_scanned']++;
+
+            $modified  = $decoded;
+            $hadMatch  = false;
+            foreach ($substitutions as $needle => $replacement) {
+                $count    = 0;
+                $modified = str_replace($needle, $replacement, $modified, $count);
+                if ($count > 0) {
+                    $stats['replacements_per_needle'][$needle] += $count;
+                    $hadMatch = true;
+                }
+            }
+
+            if ($hadMatch === true) {
+                // set_stream($_, false) re-compresses via the filter chain
+                // configured on the object (FlateDecode here) and updates Length.
+                $obj->set_stream($modified, false);
+
+                // get_object_iterator() reads each object fresh from
+                // $this->_buffer via PDFUtilFnc::find_object — the
+                // mutation above lives only on the iterator's
+                // throwaway PDFObject reference. Register the modified
+                // object into $_pdf_objects so subsequent get_object()
+                // calls (during to_pdf_file_b's rebuild loop) return
+                // OUR copy, not a fresh parse of the original bytes.
+                $this->_pdf_objects[$oid] = $obj;
+
+                $stats['streams_modified']++;
+            }
+        }
+
+        foreach ($stats['replacements_per_needle'] as $needle => $count) {
+            if ($count === 0) $stats['unmatched_needles'][] = $needle;
+        }
+
+        return $stats;
+    }
+
+    /**
      * This functions outputs the document to a buffer object, ready to be dumped to a file.
      * @param rebuild whether we are rebuilding the whole xref table or not (in case of incremental versions, we should use "false")
      * @return ?Buffer a buffer that contains a pdf dumpable document or null if a signature was to be created but could not be
