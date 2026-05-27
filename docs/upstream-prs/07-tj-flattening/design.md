@@ -69,3 +69,42 @@ The flattener doesn't track which font is active at any given TJ operator. It re
 | Off-by-one in operand-stack walking | Medium | Test with TJ operators surrounded by various other operators (BT/ET boundaries, q/Q states, multiple Tj/TJ in a row) |
 | Kerning loss has unexpected visual impact on a Woo PDF | Low | Document the trade-off; the consumer can choose to skip the flattener for kerning-sensitive use cases |
 | Performance — content streams can be large (multi-MB for image-heavy PDFs) | Low | Tokenisation is single-pass linear; profile and confirm O(n) on a realistic input |
+
+
+---
+
+## Implementation note (shipped 2026-05-27 on `feat/tj-flattening`)
+
+Stacked on `feat/tounicode-cmap` (#06). Adds TJ kerning-array support to the text-space matcher introduced in PR #06. New PDFDoc helpers:
+
+- `processTjArray($stream, $tjPos, $copyFrom, $substitutions, $fontInfo, $oid, $stats): ?array` — main handler invoked when the operator walker hits a `TJ`. Locates the `[...]` operand, parses entries, matches needles, and returns `[preChunk, replacement, opEndOffset]` for the caller to splice.
+- `parseTjArrayContent($content): ?array` — walks the array's inner bytes, producing entries of two kinds: `text` (with bytes + shape `literal|hex`) and `kern` (with the original numeric token).
+- `renderTjArray($entries)` / `renderTjFragment($entry)` — emit a list of entries back to PDF syntax preserving the original shapes.
+
+Splice algorithm per D2:
+
+| Match position | Output |
+|---|---|
+| Full TJ matched | `(placeholder) Tj` |
+| Prefix matched | `(placeholder) Tj [<remaining>] TJ` |
+| Suffix matched | `[<leading>] TJ (placeholder) Tj` |
+| Middle matched | `[<leading>] TJ (placeholder) Tj [<trailing>] TJ` |
+
+Kerning OUTSIDE the match span is preserved; kerning INSIDE is discarded (per D2 — micro-kerning values are character-specific and don't apply to the synthetic placeholder). Trailing/leading kerning entries in the surrounding arrays are trimmed to avoid degenerate `[... -5]` shapes.
+
+CID-boundary alignment: matches whose start or end falls in the interior of a fragment (e.g. one fragment resolves to a `fi` ligature and the needle ends with `f` only) are skipped and recorded as `cid_split_mismatch` — same diagnostic key as PR #06's CID-interior-split case.
+
+Diagnostic surface grew with `tj_arrays_modified: int` (counter for matched TJ operators, separate from `streams_modified`).
+
+### Verification
+
+`examples/poc-tj-flattening.php` (new) — 5 REQs covered via synthesised PDF fixtures with character-level TJ kerning splits:
+- Full TJ matched → `(placeholder) Tj` (no surrounding TJ)
+- Prefix matched → `(placeholder) Tj [<remaining>] TJ`
+- Suffix matched → `[<leading>] TJ (placeholder) Tj`
+- Middle matched → `[<leading>] TJ (placeholder) Tj [<trailing>] TJ`
+- Existing PoC `Tj`-only path still green
+
+All 7 prior gates remain green. The whole stack (PoC + dispatcher + 4 filters + CMap + TJ) is now production-ready except for the Helvetica fallback (PR #08).
+
+Implementation footprint: 4 new helpers in PDFDoc (~250 LOC). PHP 7.4 compat preserved. No new composer dependencies.
