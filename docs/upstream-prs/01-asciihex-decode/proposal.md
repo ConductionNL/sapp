@@ -22,3 +22,17 @@ This feature is the first in a series adding decoder coverage for the text-relev
 - **Downstream consumers:** PDF objects using `/Filter /ASCIIHexDecode` become readable / writable. Nothing previously working regresses.
 - **Spec target:** PDF 1.7 §7.4.2 (ASCIIHexDecode Filter).
 - **Out of scope:** filter chaining (`/Filter [/X /Y]` array form, separate PR), other filters in the series (separate PRs).
+
+
+---
+
+## Implementation note (shipped 2026-05-27 on `feat/asciihex-decode`)
+
+Implementation landed on `feat/asciihex-decode` stacked on `feat/filter-chain-dispatch` (#05). Canonical contract lives in `openspec/changes/feat-asciihex-decode/`. Method names as shipped (all `protected static` on `PDFObject`):
+
+- `ASCIIHexDecode($_stream, $params): string|false` — strips whitespace via PDF 1.7 §7.5.1 character class, finds EOD `>` and discards anything after, pads odd trailing nibble with `0` (§7.4.2 ¶3), illegal chars → `p_error()` + return raw input.
+- `ASCIIHexEncode($_stream, $params): string` — `strtoupper(bin2hex(...))` + `chunk_split(..., 80, "\n")` + EOD `>`, empty input emits just `>`.
+
+Both are wired into `apply_filter_chain_decode` / `apply_filter_chain_encode` via the `case 'ASCIIHexDecode':` arm.
+
+Verification: `examples/poc-filter-roundtrip-asciihex.php` covers all 5 REQs (basic + odd-length + whitespace + lowercase + trailing-after-EOD + lossless round-trip on 1024 random bytes + illegal-char fail-safe + chain integration single-filter and ASCIIHex+Flate two-filter). Companion dispatcher test on `feat/filter-chain-dispatch` updated to use `/SappTestUnknownFilter` so it stays valid as subsequent filter PRs land real implementations.

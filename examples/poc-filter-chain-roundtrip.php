@@ -131,7 +131,11 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
     $originalCompressed = (string) gzcompress("doesn't matter — won't decode through the unknown filter");
 
     $unknownChain = new PDFValueList();
-    $unknownChain->push(new PDFValueType('ASCIIHexDecode')); // ships in PR #01 — currently unknown
+    // Use a deliberately-fake filter name so this test stays valid as
+    // PRs #01-#04 land real implementations of ASCIIHex / ASCII85 /
+    // RunLength / LZW. The dispatcher's fail-safe path is what's under
+    // test, not any particular filter's availability.
+    $unknownChain->push(new PDFValueType('SappTestUnknownFilter'));
     $unknownChain->push(new PDFValueType('FlateDecode'));
 
     $obj = buildObj($unknownChain, $originalCompressed);
