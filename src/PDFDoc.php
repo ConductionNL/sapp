@@ -803,14 +803,43 @@ class PDFDoc extends Buffer {
      *               - cid_split_mismatch: array<int,array<string,int>>
      */
     public function replaceTextInDocument(array $substitutions): array {
+        // Public-API parameter validation (PR #08 / D6). Reject entries
+        // whose needle is empty (would match everywhere) or whose
+        // placeholder contains bytes we can't safely emit in a PDF
+        // string literal without escape-handling we don't support yet.
+        $rejectedSubstitutions = [];
+        $cleanSubs = [];
+        foreach ($substitutions as $needle => $placeholder) {
+            if ($needle === '') {
+                $rejectedSubstitutions[''] = 'needle is empty (would match everywhere)';
+                continue;
+            }
+            if (preg_match('/[\\x00-\\x1F]/', $placeholder) === 1) {
+                $rejectedSubstitutions[$needle] = 'placeholder contains control characters (0x00-0x1F)';
+                continue;
+            }
+            if (preg_match('/[()\\\\]/', $placeholder) === 1) {
+                $rejectedSubstitutions[$needle] = 'placeholder contains PDF-string-escape-significant chars (()\\); not supported in this version';
+                continue;
+            }
+            $cleanSubs[$needle] = $placeholder;
+        }
+
         $stats = [
-            'streams_scanned'         => 0,
-            'streams_modified'        => 0,
-            'replacements_per_needle' => array_fill_keys(array_keys($substitutions), 0),
-            'unmatched_needles'       => [],
-            'font_encoding_misses'    => [],
-            'cid_split_mismatch'      => [],
+            'streams_scanned'             => 0,
+            'streams_modified'            => 0,
+            'replacements_per_needle'     => array_fill_keys(array_keys($cleanSubs), 0),
+            'unmatched_needles'           => [],
+            'font_encoding_misses'        => [],
+            'cid_split_mismatch'          => [],
+            'tj_arrays_modified'          => 0,
+            'subset_font_fallbacks_used'  => 0,
+            'rejected_substitutions'      => $rejectedSubstitutions,
         ];
+
+        if (count($cleanSubs) === 0) {
+            return $stats;
+        }
 
         $fontContext = $this->buildFontContext();
 
@@ -829,9 +858,10 @@ class PDFDoc extends Buffer {
             // in the document if no page reference is found (common for
             // synthesised fixtures).
             $pageFonts = $fontContext['streamToFonts'][$oid] ?? $fontContext['allFonts'];
+            $pageOid = $fontContext['streamToPage'][$oid] ?? null;
 
             $modified = $this->replaceInContentStream(
-                $decoded, $substitutions, $pageFonts, $oid, $stats
+                $decoded, $cleanSubs, $pageFonts, $pageOid, $oid, $stats
             );
 
             if ($modified !== $decoded) {
@@ -849,6 +879,124 @@ class PDFDoc extends Buffer {
     }
 
     /**
+     * Per-page record of whether the Helvetica fallback font resource
+     * was already injected into the page's /Resources/Font.
+     *
+     * @var array<int, string> pageOid → injected fallback resource name (e.g. '/F-fb-anonym')
+     */
+    private $fallbackFontInjected = [];
+
+    /**
+     * Cached OID of the Helvetica fallback font object once created.
+     *
+     * @var int|null
+     */
+    private $fallbackFontOid = null;
+
+    /**
+     * Lazily create the standard `/Helvetica` Type1 font object and
+     * register it on the named page's /Resources/Font as a fallback.
+     *
+     * Idempotent per page: subsequent calls for the same page return
+     * the previously chosen resource name without re-injecting.
+     * If the page has no own /Resources, the inherited resources are
+     * promoted to page-level first (D3).
+     *
+     * @param int $pageOid The page object's OID.
+     *
+     * @return string|null The resource name (with leading slash) suitable
+     *                     for `Tf` operators; null when injection fails
+     *                     (e.g. page not found).
+     */
+    private function injectFallbackFontResource($pageOid) {
+        if (isset($this->fallbackFontInjected[$pageOid])) {
+            return $this->fallbackFontInjected[$pageOid];
+        }
+
+        $pageObj = $this->get_object($pageOid);
+        if ($pageObj === false) return null;
+        $pageValue = $pageObj->get_value();
+
+        // Create the Helvetica font object once per document.
+        if ($this->fallbackFontOid === null) {
+            $fontObj = $this->create_object([
+                'Type'     => '/Font',
+                'Subtype'  => '/Type1',
+                'BaseFont' => '/Helvetica',
+                'Encoding' => '/WinAnsiEncoding',
+            ]);
+            $this->fallbackFontOid = $fontObj->get_oid();
+        }
+
+        // Resolve the page's Resources dict. Promote inherited resources
+        // to page level if missing (D3).
+        $resources = isset($pageValue['Resources']) ? $pageValue['Resources'] : null;
+        if ($resources === null) {
+            $pageValue['Resources'] = new \ddn\sapp\pdfvalue\PDFValueObject();
+            $resources = $pageValue['Resources'];
+        } elseif (is_a($resources, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
+            // Resources is a reference — resolve, deep-copy, attach to page.
+            $resObj = $this->get_indirect_object($resources);
+            if (is_object($resObj) && method_exists($resObj, 'get_value')) {
+                $pageValue['Resources'] = clone $resObj->get_value();
+                $resources = $pageValue['Resources'];
+            }
+        }
+
+        // Resolve the Font sub-dict.
+        $fontDict = isset($resources['Font']) ? $resources['Font'] : null;
+        if ($fontDict === null) {
+            $resources['Font'] = new \ddn\sapp\pdfvalue\PDFValueObject();
+            $fontDict = $resources['Font'];
+        } elseif (is_a($fontDict, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
+            $fontDictObj = $this->get_indirect_object($fontDict);
+            if (is_object($fontDictObj) && method_exists($fontDictObj, 'get_value')) {
+                $resources['Font'] = clone $fontDictObj->get_value();
+                $fontDict = $resources['Font'];
+            }
+        }
+
+        // Pick a non-colliding resource name. Default: F-fb-anonym.
+        $base = 'F-fb-anonym';
+        $name = $base;
+        $i = 2;
+        $existingKeys = method_exists($fontDict, 'get_keys') ? $fontDict->get_keys() : [];
+        while (in_array($name, $existingKeys, true)) {
+            $name = $base . '-' . ($i++);
+        }
+
+        $fontDict[$name] = new \ddn\sapp\pdfvalue\PDFValueReference($this->fallbackFontOid);
+
+        // Re-register the page object so the modified Resources land
+        // in the rebuild path (same write-back fix as the PoC).
+        $this->_pdf_objects[$pageOid] = $pageObj;
+
+        $this->fallbackFontInjected[$pageOid] = '/' . $name;
+        return '/' . $name;
+    }
+
+    /**
+     * Try to encode a placeholder through the Helvetica fallback font.
+     * Returns null when even WinAnsi can't encode (e.g. non-Latin chars).
+     *
+     * @param string $unicode UTF-8 placeholder.
+     *
+     * @return string|null Encoded bytes in /WinAnsiEncoding; null on miss.
+     */
+    private function encodeViaFallback($unicode) {
+        $winAnsi = \ddn\sapp\FontEncoding::forName('/WinAnsiEncoding');
+        $out = '';
+        $chars = preg_split('//u', $unicode, -1, PREG_SPLIT_NO_EMPTY);
+        if ($chars === false) return null;
+        foreach ($chars as $ch) {
+            $byte = $winAnsi->unicodeToByte($ch);
+            if ($byte === null) return null;
+            $out .= chr($byte);
+        }
+        return $out;
+    }
+
+    /**
      * Walk a single content stream's operators, resolve Tj operands
      * through the active font, match needles in text space, and
      * splice placeholders back into the stream.
@@ -856,12 +1004,13 @@ class PDFDoc extends Buffer {
      * @param string                                                $stream        Decoded content stream bytes.
      * @param array<string, string>                                 $substitutions Needle → placeholder.
      * @param array<string, array{encoding: \ddn\sapp\FontEncoding, cmap: ?\ddn\sapp\CMap, baseFont: string}> $pageFonts Font-resource name → encoding/cmap.
+     * @param int|null                                              $pageOid       The page this content stream belongs to (for fallback injection).
      * @param int                                                   $oid           Object id for diagnostic reporting.
      * @param array                                                 $stats         Diagnostic accumulator (modified by reference).
      *
      * @return string Possibly-modified stream bytes.
      */
-    private function replaceInContentStream($stream, array $substitutions, array $pageFonts, $oid, array &$stats) {
+    private function replaceInContentStream($stream, array $substitutions, array $pageFonts, $pageOid, $oid, array &$stats) {
         // Find every Tj operator and the Tf that's active at it.
         // The Tj operand is either `(literal)` or `<hex>`.
         // Pattern captures the operand region for surgical replacement.
@@ -895,7 +1044,7 @@ class PDFDoc extends Buffer {
 
             if ($nextOp === 'TJ') {
                 $fontInfo = ($activeFont !== null) ? ($pageFonts[$activeFont] ?? null) : null;
-                $tjResult = $this->processTjArray($stream, $next, $pos, $substitutions, $fontInfo, $oid, $stats);
+                $tjResult = $this->processTjArray($stream, $next, $pos, $substitutions, $fontInfo, $pageOid, $oid, $stats);
                 if ($tjResult !== null) {
                     [$preChunk, $replacement, $opEnd] = $tjResult;
                     $output .= $preChunk . $replacement;
@@ -951,19 +1100,50 @@ class PDFDoc extends Buffer {
 
                 // Encode the placeholder back through the active font.
                 $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
+                $useFallback = false;
+                $fallbackResourceName = null;
                 if ($encodedPlaceholder === null) {
-                    $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
-                    $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
-                    continue;
+                    // Active font miss — try the Helvetica fallback (PR #08).
+                    $fallbackBytes = $this->encodeViaFallback($placeholder);
+                    if ($fallbackBytes !== null && $pageOid !== null) {
+                        $fallbackResourceName = $this->injectFallbackFontResource($pageOid);
+                        if ($fallbackResourceName !== null) {
+                            $encodedPlaceholder = $fallbackBytes;
+                            $useFallback = true;
+                        }
+                    }
+                    if ($encodedPlaceholder === null) {
+                        $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
+                        $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
+                        continue;
+                    }
                 }
 
                 // Locate the match in the resolved text and translate
                 // back to byte offsets in the operand. For simplicity
                 // we re-resolve the operand in-place and replace the
-                // needle's worth of bytes/codepoints.
-                $newOperandBytes = $this->spliceOperand(
-                    $newOperandBytes, $newOperandShape, $needle, $encodedPlaceholder, $fontInfo, $stats, $oid
-                );
+                // needle's worth of bytes/codepoints. For the fallback
+                // path we splice an empty marker first, then emit the
+                // q/Q-wrapped placeholder via a different code path.
+                if ($useFallback === true) {
+                    // Splice an empty placeholder in the existing operand
+                    // (to remove the needle bytes) and append the q/Q
+                    // wrapped placeholder operator after the Tj.
+                    $newOperandBytes = $this->spliceOperand(
+                        $newOperandBytes, $newOperandShape, $needle, '', $fontInfo, $stats, $oid
+                    );
+                    $stats['subset_font_fallbacks_used']++;
+                    // Remember the wrapped emit for after-the-Tj append.
+                    if (!isset($pendingFallbackAppend)) {
+                        $pendingFallbackAppend = '';
+                    }
+                    $pendingFallbackAppend .= ' q ' . $fallbackResourceName . ' 12 Tf ('
+                        . $this->escapePdfLiteral($encodedPlaceholder) . ') Tj Q';
+                } else {
+                    $newOperandBytes = $this->spliceOperand(
+                        $newOperandBytes, $newOperandShape, $needle, $encodedPlaceholder, $fontInfo, $stats, $oid
+                    );
+                }
                 $stats['replacements_per_needle'][$needle]++;
                 $appliedAny = true;
                 // Refresh resolved text for any subsequent needle.
@@ -981,6 +1161,12 @@ class PDFDoc extends Buffer {
             // Copy from operand-end through the Tj operator.
             $opEnd = $next + 2;
             $output .= substr($stream, $operandEnd, $opEnd - $operandEnd);
+            // If a fallback splice was queued (PR #08), append the
+            // q/Q-wrapped placeholder Tj after the original operator.
+            if (isset($pendingFallbackAppend) && $pendingFallbackAppend !== '') {
+                $output .= $pendingFallbackAppend;
+                unset($pendingFallbackAppend);
+            }
             $pos = $opEnd;
         }
 
@@ -1016,12 +1202,13 @@ class PDFDoc extends Buffer {
      * @param int                   $copyFrom      Byte offset from which to copy unchanged into preChunk.
      * @param array<string, string> $substitutions Needle → placeholder.
      * @param array|null            $fontInfo      Active font info.
+     * @param int|null              $pageOid       Page owning this content stream (for fallback injection).
      * @param int                   $oid           Object id (diagnostic).
      * @param array                 $stats         Diagnostic accumulator (by-ref).
      *
      * @return array{0:string,1:string,2:int}|null
      */
-    private function processTjArray($stream, $tjPos, $copyFrom, array $substitutions, $fontInfo, $oid, array &$stats) {
+    private function processTjArray($stream, $tjPos, $copyFrom, array $substitutions, $fontInfo, $pageOid, $oid, array &$stats) {
         // Find the `]` immediately preceding the TJ operator (skip whitespace).
         $closeBracket = -1;
         for ($i = $tjPos - 1; $i >= 0; $i--) {
@@ -1092,10 +1279,22 @@ class PDFDoc extends Buffer {
 
             // Encode the placeholder via the active font's forward map.
             $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
+            $tjUseFallback = false;
+            $tjFallbackResourceName = null;
             if ($encodedPlaceholder === null) {
-                $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
-                $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
-                continue;
+                $fallbackBytes = $this->encodeViaFallback($placeholder);
+                if ($fallbackBytes !== null && $pageOid !== null) {
+                    $tjFallbackResourceName = $this->injectFallbackFontResource($pageOid);
+                    if ($tjFallbackResourceName !== null) {
+                        $encodedPlaceholder = $fallbackBytes;
+                        $tjUseFallback = true;
+                    }
+                }
+                if ($encodedPlaceholder === null) {
+                    $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
+                    $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
+                    continue;
+                }
             }
 
             // Build the new entries: everything BEFORE startFragIdx in
@@ -1134,7 +1333,15 @@ class PDFDoc extends Buffer {
             if (count($leadingEntries) > 0) {
                 $replacement .= $this->renderTjArray($leadingEntries) . ' TJ ';
             }
-            $replacement .= $this->renderTjFragment($placeholderEnt) . ' Tj';
+            if ($tjUseFallback === true) {
+                // Emit the placeholder under the fallback font, wrapped
+                // in q/Q so the original font is restored afterwards.
+                $replacement .= 'q ' . $tjFallbackResourceName . ' 12 Tf ('
+                    . $this->escapePdfLiteral($encodedPlaceholder) . ') Tj Q';
+                $stats['subset_font_fallbacks_used']++;
+            } else {
+                $replacement .= $this->renderTjFragment($placeholderEnt) . ' Tj';
+            }
             if (count($trailingEntries) > 0) {
                 $replacement .= ' ' . $this->renderTjArray($trailingEntries) . ' TJ';
             }
@@ -1248,11 +1455,12 @@ class PDFDoc extends Buffer {
      * dictionaries; parse each font's /ToUnicode (if present) into a
      * CMap; build a FontEncoding from /Encoding (or default to WinAnsi).
      *
-     * @return array{streamToFonts: array<int, array>, allFonts: array}
+     * @return array{streamToFonts: array<int, array>, streamToPage: array<int, int>, allFonts: array}
      */
     private function buildFontContext() {
         $allFonts = [];        // resource-name → encoding/cmap info (global merge)
         $streamToFonts = [];   // content-stream OID → page-specific font map
+        $streamToPage = [];    // content-stream OID → page OID (for fallback font injection)
 
         foreach ($this->get_object_iterator() as $oid => $obj) {
             $value = $obj->get_value();
@@ -1283,6 +1491,7 @@ class PDFDoc extends Buffer {
 
             foreach ($contentOids as $cOid) {
                 $streamToFonts[$cOid] = $pageFonts;
+                $streamToPage[$cOid] = $oid;
             }
 
             // Also merge into the global pool.
@@ -1293,7 +1502,7 @@ class PDFDoc extends Buffer {
             }
         }
 
-        return ['streamToFonts' => $streamToFonts, 'allFonts' => $allFonts];
+        return ['streamToFonts' => $streamToFonts, 'streamToPage' => $streamToPage, 'allFonts' => $allFonts];
     }
 
     /**
