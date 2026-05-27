@@ -210,6 +210,125 @@ class PDFObject implements ArrayAccess {
     }
 
     /**
+     * Decode a RunLengthDecode-encoded stream per PDF 1.7 §7.4.5.
+     *
+     * Length-byte semantics:
+     *   - 0 <= L <= 127  → copy next L+1 literal bytes
+     *   - L == 128       → EOD marker (stop)
+     *   - 129 <= L <= 255 → repeat next byte (257 - L) times
+     *
+     * Bytes after EOD are ignored. Truncated literal or repeat blocks
+     * (input runs out before delivering all required bytes) → p_error +
+     * return raw input. Missing EOD also treated as truncation.
+     *
+     * @param string $_stream Encoded stream bytes.
+     * @param mixed  $params  Unused (RunLengthDecode takes no parameters per Table 5).
+     *
+     * @return string|false Decoded binary bytes; original stream on truncation failure.
+     */
+    protected static function RunLengthDecode($_stream, $params) {
+        $out = '';
+        $len = strlen($_stream);
+        $i = 0;
+        $hadEod = false;
+
+        while ($i < $len) {
+            $L = ord($_stream[$i]);
+            $i++;
+
+            if ($L === 128) {
+                $hadEod = true;
+                break;
+            }
+
+            if ($L <= 127) {
+                // Literal block: copy next L+1 bytes.
+                $copy = $L + 1;
+                if ($i + $copy > $len) {
+                    p_error('RunLengthDecode: truncated literal block (need '.$copy.' bytes, '.($len - $i).' available)');
+                    return $_stream;
+                }
+                $out .= substr($_stream, $i, $copy);
+                $i += $copy;
+            } else {
+                // Repeat block: copy next byte (257 - L) times.
+                if ($i >= $len) {
+                    p_error('RunLengthDecode: truncated repeat block (no byte to repeat)');
+                    return $_stream;
+                }
+                $count = 257 - $L;
+                $out .= str_repeat($_stream[$i], $count);
+                $i++;
+            }
+        }
+
+        if ($hadEod === false) {
+            p_error('RunLengthDecode: input ended without EOD marker (0x80)');
+            return $_stream;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Encode binary bytes via RunLengthEncode per PDF 1.7 §7.4.5.
+     *
+     * Greedy run detection: when 2+ adjacent identical bytes appear,
+     * flush any pending literal block and emit a repeat block (capped at
+     * 128 bytes per block). Otherwise accumulate literals (capped at 128
+     * per block). Always emits the trailing 0x80 EOD marker, including
+     * for empty input (output is a single byte).
+     *
+     * @param string $_stream Raw binary input.
+     * @param mixed  $params  Unused.
+     *
+     * @return string Encoded stream including EOD marker.
+     */
+    protected static function RunLengthEncode($_stream, $params) {
+        $out = '';
+        $len = strlen($_stream);
+        $i = 0;
+
+        while ($i < $len) {
+            // Try to extend a run from position $i.
+            $runByte = $_stream[$i];
+            $runLen = 1;
+            while ($i + $runLen < $len && $_stream[$i + $runLen] === $runByte && $runLen < 128) {
+                $runLen++;
+            }
+
+            if ($runLen >= 2) {
+                // Repeat block: length byte = 257 - runLen.
+                $out .= chr(257 - $runLen) . $runByte;
+                $i += $runLen;
+                continue;
+            }
+
+            // Accumulate a literal block. Cap at 128 bytes. The block
+            // ends at end-of-stream OR when a run of 2+ starts (so we
+            // can emit the repeat block).
+            $literalStart = $i;
+            $literalLen = 0;
+            while ($i < $len && $literalLen < 128) {
+                // Peek ahead: if the next 2 bytes are identical, stop
+                // accumulating so the repeat block can take them.
+                if ($i + 1 < $len && $_stream[$i] === $_stream[$i + 1]) {
+                    break;
+                }
+                $i++;
+                $literalLen++;
+            }
+
+            // Literal block: length byte = literalLen - 1, followed by bytes.
+            $out .= chr($literalLen - 1) . substr($_stream, $literalStart, $literalLen);
+        }
+
+        // EOD marker.
+        $out .= chr(128);
+        return $out;
+    }
+
+    /**
      * Decode an ASCIIHexDecode-encoded stream per PDF 1.7 §7.4.2.
      *
      * Accepts the alphabet `0..9 A..F a..f` plus whitespace plus the
@@ -420,6 +539,13 @@ class PDFObject implements ArrayAccess {
                     }
                     $bytes = $decoded;
                     break;
+                case 'RunLengthDecode':
+                    $decoded = self::RunLengthDecode($bytes, $params[$i] ?? null);
+                    if ($decoded === false) {
+                        return false;
+                    }
+                    $bytes = $decoded;
+                    break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");
                     return false;
@@ -455,6 +581,9 @@ class PDFObject implements ArrayAccess {
                     break;
                 case 'ASCIIHexDecode':
                     $bytes = self::ASCIIHexEncode($bytes, $params[$i] ?? null);
+                    break;
+                case 'RunLengthDecode':
+                    $bytes = self::RunLengthEncode($bytes, $params[$i] ?? null);
                     break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");

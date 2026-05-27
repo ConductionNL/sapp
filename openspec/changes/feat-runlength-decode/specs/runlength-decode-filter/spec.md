@@ -30,8 +30,8 @@ The encoder MUST emit a sequence of length-prefixed blocks (literal or repeat) t
 
 #### Scenario: Literal-only input
 
-- **WHEN** the input is the 5-byte string `Hello` (all distinct adjacent bytes)
-- **THEN** the encoder output MUST begin with `\x04Hello` (literal-5-bytes block) and MUST end with `\x80` (EOD)
+- **WHEN** the input is a 5-byte string with no adjacent duplicates (e.g. `"abcde"`)
+- **THEN** the encoder output MUST begin with `\x04` (length byte = literalLen - 1 = 4) followed by the 5 literal bytes and MUST end with `\x80` (EOD)
 
 #### Scenario: Repeat-only input
 

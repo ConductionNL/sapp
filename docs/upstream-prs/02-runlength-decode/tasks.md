@@ -23,3 +23,19 @@
 - [ ] 4.1 No regression in FlateDecode or ASCIIHexDecode paths.
 - [ ] 4.2 No new dependencies.
 - [ ] 4.3 Spec REQ-01 through REQ-04 each have a passing verification step.
+
+
+---
+
+## Implementation note (shipped 2026-05-27 on `feat/runlength-decode`)
+
+Implementation landed on `feat/runlength-decode` stacked on `feat/asciihex-decode` (#01), which stacks on `feat/filter-chain-dispatch` (#05). Canonical contract lives in `openspec/changes/feat-runlength-decode/`. Method names as shipped (both `protected static` on `PDFObject`):
+
+- `RunLengthDecode($_stream, $params): string|false` — single-pass state machine; literal blocks (`L ∈ [0,127]`), EOD (`L = 128`), repeat blocks (`L ∈ [129,255]` → repeat next byte `257 - L` times). Defensive bounds check before each `substr` / single-byte read; truncation / missing EOD → `p_error()` + return raw input.
+- `RunLengthEncode($_stream, $params): string` — greedy run-or-literal accumulator (D2). Run detection caps at 128 bytes per block; literals cap at 128 per block. Always emits trailing `\x80` EOD (including empty input → single-byte `\x80` output per OQ1).
+
+Wired into `apply_filter_chain_decode` / `apply_filter_chain_encode` via the `case 'RunLengthDecode':` arm.
+
+Verification: `examples/poc-filter-roundtrip-runlength.php` covers all 5 REQs (literal-run / repeat-run / mixed / EOD-halts / encode-shapes / empty-input / 1024-byte mixed-pattern lossless round-trip / 3 truncation fail-safes / chain integration single-filter and RunLength+Flate two-filter).
+
+Implementation footprint: ~70 LOC for the two helpers + 4 LOC of dispatcher arms. PHP 7.4 compat preserved, no new composer dependencies.
