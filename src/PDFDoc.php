@@ -764,52 +764,43 @@ class PDFDoc extends Buffer {
     }
 
     /**
-     * Replace literal byte sequences in this document's content streams.
+     * Replace text in this document's content streams, resolving through
+     * each font's /ToUnicode CMap or implicit encoding before matching.
      *
-     * **This is the proof-of-concept implementation** for the
-     * text-replacement feature being staged for upstream contribution on
-     * `work/text-replacement` (see `docs/upstream-prs/08-text-replacement-api/`
-     * for the eventual upstream-ready API).
+     * Per `feat-tounicode-cmap` (PR #06): the matcher operates in text
+     * space, not byte space. Tj operator operands are resolved through
+     * the active font's encoding (either a parsed /ToUnicode CMap or
+     * an implicit /WinAnsiEncoding-style table) and concatenated into a
+     * Unicode view of the page text. Needles are searched against the
+     * Unicode view; placeholders are encoded back to bytes through the
+     * active font's forward map before splicing.
      *
-     * PoC scope (locked in the consumer change `pdf-anonymisation`,
-     * design.md §D4):
+     * Scope (this PR):
+     *   - Tj operator only — TJ kerning-array flattening = PR #07.
+     *   - The placeholder is emitted via the active font's forward
+     *     map. When the font can't encode every placeholder character,
+     *     the match is skipped and recorded as a `font_encoding_misses`
+     *     diagnostic. The Helvetica fallback that recovers from this
+     *     case is PR #08.
+     *   - The needle's match must fit fully inside a single Tj operand
+     *     (cross-Tj matches use TJ flattening = #07).
      *
-     *   - `/FlateDecode`-encoded streams only. Other filters (LZW /
-     *     ASCII85 / ASCIIHex / RunLength) + chaining come with the
-     *     upstream PRs #01-#05 in `docs/upstream-prs/`.
-     *   - **Byte-level literal match** in the decoded stream. No font-
-     *     encoding resolution (Identity-H / ToUnicode CMap) — upstream
-     *     PR #06.
-     *   - **No TJ kerning-array flattening** — works on streams whose
-     *     needle lives inside a single `Tj` operator. Upstream PR #07
-     *     adds TJ flattening.
-     *   - **No font switch**. The placeholder is emitted in whatever
-     *     font is active at the match position. Works when the active
-     *     font's encoding can render the placeholder's bytes (e.g.
-     *     `/WinAnsiEncoding` with placeholder `[PERSON: 7]`). Upstream
-     *     PR #08 adds the Helvetica fallback for subset fonts.
+     * Backwards compat: WinAnsi-encoded streams with literal-string Tj
+     * operators (the PoC fixture) continue to work — the resolution
+     * path for `/WinAnsiEncoding` is byte-for-byte the same Unicode
+     * codepoints as the input bytes for the printable-ASCII range, so
+     * needle matches in text space land at the same byte offsets they
+     * did in the byte-space PoC.
      *
-     * The PoC's purpose is to prove the decode → match → replace →
-     * re-encode → rebuild-xref pipeline produces a valid output PDF
-     * that downstream consumers (smalot/pdfparser) can re-extract
-     * cleanly. The polished public API + upstream-bound generic
-     * primitives ship after upstream merges accept the foundation
-     * work in PRs #01-#07.
-     *
-     * @param array<string, string> $substitutions Literal byte
-     *                                             sequences to replace.
-     *                                             Keys are needles,
-     *                                             values are placeholders.
-     *                                             Both MUST be representable
-     *                                             in the active fonts'
-     *                                             encodings (PoC assumes
-     *                                             WinAnsi-equivalent ASCII).
+     * @param array<string, string> $substitutions Needle (UTF-8) → placeholder (UTF-8).
      *
      * @return array Diagnostic surface:
-     *               - `streams_scanned` (int): total FlateDecode streams visited
-     *               - `streams_modified` (int): how many had at least one match
-     *               - `replacements_per_needle` (array<string, int>): per-key counts
-     *               - `unmatched_needles` (string[]): keys with zero matches across the document
+     *               - streams_scanned: int
+     *               - streams_modified: int
+     *               - replacements_per_needle: array<string,int>
+     *               - unmatched_needles: string[]
+     *               - font_encoding_misses: array<int,array<string,string>>
+     *               - cid_split_mismatch: array<int,array<string,int>>
      */
     public function replaceTextInDocument(array $substitutions): array {
         $stats = [
@@ -817,52 +808,35 @@ class PDFDoc extends Buffer {
             'streams_modified'        => 0,
             'replacements_per_needle' => array_fill_keys(array_keys($substitutions), 0),
             'unmatched_needles'       => [],
+            'font_encoding_misses'    => [],
+            'cid_split_mismatch'      => [],
         ];
+
+        $fontContext = $this->buildFontContext();
 
         foreach ($this->get_object_iterator() as $oid => $obj) {
             $value = $obj->get_value();
             if (!isset($value['Filter'])) continue;
 
-            // PoC scope: FlateDecode only. The chained-filter dispatch (PR #05)
-            // is what eventually lets us walk every text-relevant stream.
-            $filter = (string) $value['Filter'];
-            if ($filter !== '/FlateDecode') continue;
-
-            // Skip non-content streams (font subsets, XObjects without text,
-            // image-bearing streams). Cheap heuristic: a content stream contains
-            // a BT/ET pair. False positives are harmless (we'd just str_replace
-            // bytes that don't match anything).
             $decoded = $obj->get_stream(false);
             if ($decoded === false) continue;
             if (strpos($decoded, 'BT') === false) continue;
 
             $stats['streams_scanned']++;
 
-            $modified  = $decoded;
-            $hadMatch  = false;
-            foreach ($substitutions as $needle => $replacement) {
-                $count    = 0;
-                $modified = str_replace($needle, $replacement, $modified, $count);
-                if ($count > 0) {
-                    $stats['replacements_per_needle'][$needle] += $count;
-                    $hadMatch = true;
-                }
-            }
+            // Font set this stream MAY use. Built from any page whose
+            // /Contents references this object. Falls back to ALL fonts
+            // in the document if no page reference is found (common for
+            // synthesised fixtures).
+            $pageFonts = $fontContext['streamToFonts'][$oid] ?? $fontContext['allFonts'];
 
-            if ($hadMatch === true) {
-                // set_stream($_, false) re-compresses via the filter chain
-                // configured on the object (FlateDecode here) and updates Length.
+            $modified = $this->replaceInContentStream(
+                $decoded, $substitutions, $pageFonts, $oid, $stats
+            );
+
+            if ($modified !== $decoded) {
                 $obj->set_stream($modified, false);
-
-                // get_object_iterator() reads each object fresh from
-                // $this->_buffer via PDFUtilFnc::find_object — the
-                // mutation above lives only on the iterator's
-                // throwaway PDFObject reference. Register the modified
-                // object into $_pdf_objects so subsequent get_object()
-                // calls (during to_pdf_file_b's rebuild loop) return
-                // OUR copy, not a fresh parse of the original bytes.
                 $this->_pdf_objects[$oid] = $obj;
-
                 $stats['streams_modified']++;
             }
         }
@@ -872,6 +846,630 @@ class PDFDoc extends Buffer {
         }
 
         return $stats;
+    }
+
+    /**
+     * Walk a single content stream's operators, resolve Tj operands
+     * through the active font, match needles in text space, and
+     * splice placeholders back into the stream.
+     *
+     * @param string                                                $stream        Decoded content stream bytes.
+     * @param array<string, string>                                 $substitutions Needle → placeholder.
+     * @param array<string, array{encoding: \ddn\sapp\FontEncoding, cmap: ?\ddn\sapp\CMap, baseFont: string}> $pageFonts Font-resource name → encoding/cmap.
+     * @param int                                                   $oid           Object id for diagnostic reporting.
+     * @param array                                                 $stats         Diagnostic accumulator (modified by reference).
+     *
+     * @return string Possibly-modified stream bytes.
+     */
+    private function replaceInContentStream($stream, array $substitutions, array $pageFonts, $oid, array &$stats) {
+        // Find every Tj operator and the Tf that's active at it.
+        // The Tj operand is either `(literal)` or `<hex>`.
+        // Pattern captures the operand region for surgical replacement.
+        $activeFont = null;
+        $output = '';
+        $pos = 0;
+        $len = strlen($stream);
+
+        // Strategy: scan linearly, copying source bytes to $output, but
+        // intercepting Tj / Tf operators. For each Tj operand, resolve
+        // through the active font and run substitutions in text space.
+        while ($pos < $len) {
+            // Look ahead for the next operator of interest. We scan for
+            // either Tj / Tf, finding whichever comes first.
+            $tjPos = $this->findNextOperator($stream, $pos, 'Tj');
+            $tfPos = $this->findNextOperator($stream, $pos, 'Tf');
+
+            // Pick the earlier match (if any).
+            $next = -1;
+            $nextOp = '';
+            if ($tjPos >= 0 && ($tfPos < 0 || $tjPos < $tfPos)) {
+                $next = $tjPos; $nextOp = 'Tj';
+            } elseif ($tfPos >= 0) {
+                $next = $tfPos; $nextOp = 'Tf';
+            }
+
+            if ($next < 0) {
+                // No more operators of interest; copy the rest.
+                $output .= substr($stream, $pos);
+                break;
+            }
+
+            if ($nextOp === 'Tf') {
+                // Find the font name preceding the Tf operator. Pattern:
+                // `/Name <size> Tf` (with possible whitespace).
+                if (preg_match('#/([A-Za-z0-9_+\-]+)\s+[-+\d.]+\s+Tf#', $stream, $m, 0, max(0, $next - 64))) {
+                    $activeFont = $m[1];
+                }
+                // Copy through the Tf operator unchanged.
+                $opEnd = $next + 2;
+                $output .= substr($stream, $pos, $opEnd - $pos);
+                $pos = $opEnd;
+                continue;
+            }
+
+            // Tj: find the operand region just before this position.
+            $operandInfo = $this->findTjOperand($stream, $next);
+            if ($operandInfo === null) {
+                // Couldn't parse — copy through.
+                $opEnd = $next + 2;
+                $output .= substr($stream, $pos, $opEnd - $pos);
+                $pos = $opEnd;
+                continue;
+            }
+            [$operandStart, $operandEnd, $operandBytes, $operandShape] = $operandInfo;
+
+            // Copy from $pos up to operand start.
+            $output .= substr($stream, $pos, $operandStart - $pos);
+
+            // Resolve operand to Unicode via active font.
+            $fontInfo = ($activeFont !== null) ? ($pageFonts[$activeFont] ?? null) : null;
+            $resolvedText = $this->resolveOperandToUnicode($operandBytes, $operandShape, $fontInfo);
+
+            // Try each substitution.
+            $newOperandBytes = $operandBytes;
+            $newOperandShape = $operandShape;
+            $appliedAny = false;
+            foreach ($substitutions as $needle => $placeholder) {
+                if ($resolvedText === '' || strpos($resolvedText, $needle) === false) {
+                    continue;
+                }
+
+                // Encode the placeholder back through the active font.
+                $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
+                if ($encodedPlaceholder === null) {
+                    $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
+                    $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
+                    continue;
+                }
+
+                // Locate the match in the resolved text and translate
+                // back to byte offsets in the operand. For simplicity
+                // we re-resolve the operand in-place and replace the
+                // needle's worth of bytes/codepoints.
+                $newOperandBytes = $this->spliceOperand(
+                    $newOperandBytes, $newOperandShape, $needle, $encodedPlaceholder, $fontInfo, $stats, $oid
+                );
+                $stats['replacements_per_needle'][$needle]++;
+                $appliedAny = true;
+                // Refresh resolved text for any subsequent needle.
+                $resolvedText = $this->resolveOperandToUnicode($newOperandBytes, $newOperandShape, $fontInfo);
+            }
+
+            // Emit the (possibly modified) operand back into the output,
+            // preserving the original shape (`(...)` vs `<...>`).
+            if ($newOperandShape === 'hex') {
+                $output .= '<' . strtoupper(bin2hex($newOperandBytes)) . '>';
+            } else {
+                $output .= '(' . $this->escapePdfLiteral($newOperandBytes) . ')';
+            }
+
+            // Copy from operand-end through the Tj operator.
+            $opEnd = $next + 2;
+            $output .= substr($stream, $operandEnd, $opEnd - $operandEnd);
+            $pos = $opEnd;
+        }
+
+        return $output;
+    }
+
+    /**
+     * Build a per-content-stream font context by walking the page tree.
+     *
+     * For each page: resolve /Resources/Font[name] entries to font
+     * dictionaries; parse each font's /ToUnicode (if present) into a
+     * CMap; build a FontEncoding from /Encoding (or default to WinAnsi).
+     *
+     * @return array{streamToFonts: array<int, array>, allFonts: array}
+     */
+    private function buildFontContext() {
+        $allFonts = [];        // resource-name → encoding/cmap info (global merge)
+        $streamToFonts = [];   // content-stream OID → page-specific font map
+
+        foreach ($this->get_object_iterator() as $oid => $obj) {
+            $value = $obj->get_value();
+            if (!isset($value['Type'])) continue;
+            if ((string) $value['Type'] !== '/Page') continue;
+
+            $pageFonts = $this->collectPageFonts($value);
+
+            // Find this page's content stream OIDs via /Contents.
+            $contentOids = [];
+            if (isset($value['Contents'])) {
+                $contentsValue = $value['Contents'];
+                $refs = $contentsValue->get_object_referenced();
+                if ($refs === false) {
+                    // Single reference shape (PDFValueReference). Try
+                    // get_object_referenced on the wrapped value.
+                    // get_indirect_object handles it.
+                    $contentObj = $this->get_indirect_object($contentsValue);
+                    if (is_object($contentObj) && method_exists($contentObj, 'get_oid')) {
+                        $contentOids[] = $contentObj->get_oid();
+                    }
+                } elseif (is_array($refs)) {
+                    foreach ($refs as $ref) {
+                        $contentOids[] = (int) $ref;
+                    }
+                }
+            }
+
+            foreach ($contentOids as $cOid) {
+                $streamToFonts[$cOid] = $pageFonts;
+            }
+
+            // Also merge into the global pool.
+            foreach ($pageFonts as $name => $info) {
+                if (!isset($allFonts[$name])) {
+                    $allFonts[$name] = $info;
+                }
+            }
+        }
+
+        return ['streamToFonts' => $streamToFonts, 'allFonts' => $allFonts];
+    }
+
+    /**
+     * Collect a page's font resource map.
+     *
+     * @param mixed $pageValue PDFValueObject for a /Page dictionary.
+     *
+     * @return array<string, array{encoding: \ddn\sapp\FontEncoding, cmap: ?\ddn\sapp\CMap, baseFont: string}>
+     */
+    private function collectPageFonts($pageValue) {
+        $result = [];
+        if (!isset($pageValue['Resources'])) return $result;
+        $resources = $pageValue['Resources'];
+
+        // Resources can be an inline dict or a reference; resolve.
+        if (is_a($resources, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
+            $resObj = $this->get_indirect_object($resources);
+            if (is_object($resObj) && method_exists($resObj, 'get_value')) {
+                $resources = $resObj->get_value();
+            }
+        }
+        if (!isset($resources['Font'])) return $result;
+
+        $fontDict = $resources['Font'];
+        if (is_a($fontDict, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
+            $fontDictObj = $this->get_indirect_object($fontDict);
+            if (is_object($fontDictObj) && method_exists($fontDictObj, 'get_value')) {
+                $fontDict = $fontDictObj->get_value();
+            }
+        }
+
+        // PDFValueObject implements ArrayAccess; iterate its keys.
+        if (method_exists($fontDict, 'get_keys')) {
+            $keys = $fontDict->get_keys();
+        } else {
+            return $result;
+        }
+
+        foreach ($keys as $resourceName) {
+            $fontRef = $fontDict[$resourceName];
+            $fontObj = $this->get_indirect_object($fontRef);
+            if (!is_object($fontObj) || !method_exists($fontObj, 'get_value')) {
+                continue;
+            }
+            $info = $this->buildFontInfo($fontObj);
+            if ($info !== null) {
+                $result[$resourceName] = $info;
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Parse a Font object's /Encoding + /ToUnicode into an encoding/CMap pair.
+     *
+     * @param \ddn\sapp\PDFObject $fontObj Font dictionary object.
+     *
+     * @return array{encoding: \ddn\sapp\FontEncoding, cmap: ?\ddn\sapp\CMap, baseFont: string}|null
+     */
+    private function buildFontInfo($fontObj) {
+        $fontValue = $fontObj->get_value();
+
+        $baseFont = isset($fontValue['BaseFont']) ? (string) $fontValue['BaseFont'] : '(unknown)';
+        $encodingName = isset($fontValue['Encoding']) ? (string) $fontValue['Encoding'] : '/WinAnsiEncoding';
+        $encoding = \ddn\sapp\FontEncoding::forName($encodingName);
+
+        // /ToUnicode is always an indirect reference to a stream object.
+        $cmap = null;
+        if (isset($fontValue['ToUnicode'])) {
+            $toUnicodeObj = $this->get_indirect_object($fontValue['ToUnicode']);
+            if (is_object($toUnicodeObj) && method_exists($toUnicodeObj, 'get_stream')) {
+                $cmapBytes = $toUnicodeObj->get_stream(false);
+                if (is_string($cmapBytes) && $cmapBytes !== '') {
+                    $cmap = \ddn\sapp\CMap::fromStream($cmapBytes);
+                }
+            }
+        }
+
+        return ['encoding' => $encoding, 'cmap' => $cmap, 'baseFont' => $baseFont];
+    }
+
+    /**
+     * Locate the next byte position in $stream where the named operator
+     * appears as a whole token. Returns -1 when not found.
+     *
+     * @param string $stream Decoded content stream.
+     * @param int    $start  Search start offset.
+     * @param string $op     Operator name (e.g. 'Tj', 'Tf').
+     *
+     * @return int
+     */
+    private function findNextOperator($stream, $start, $op) {
+        $offset = $start;
+        $len = strlen($stream);
+        $needle = $op;
+        while ($offset < $len) {
+            $found = strpos($stream, $needle, $offset);
+            if ($found === false) return -1;
+            // Verify $op is a standalone token: preceded by whitespace and
+            // followed by whitespace, newline, or EOF.
+            $before = $found === 0 ? ' ' : $stream[$found - 1];
+            $afterPos = $found + strlen($op);
+            $after = $afterPos >= $len ? ' ' : $stream[$afterPos];
+            if (preg_match('/\s/', $before) && (preg_match('/\s/', $after) || $afterPos === $len)) {
+                return $found;
+            }
+            $offset = $found + 1;
+        }
+        return -1;
+    }
+
+    /**
+     * Find the operand of a Tj operator at $tjPos.
+     *
+     * Returns [operandStart, operandEnd, operandBytes, shape]:
+     *   - operandStart: byte offset of `(` or `<` opening
+     *   - operandEnd: byte offset of `)` or `>` closing PLUS ONE
+     *   - operandBytes: raw decoded operand bytes
+     *   - shape: 'literal' or 'hex'
+     *
+     * Returns null if the operand can't be parsed.
+     *
+     * @param string $stream Decoded content stream.
+     * @param int    $tjPos  Byte offset of the `Tj` operator.
+     *
+     * @return array{0:int,1:int,2:string,3:string}|null
+     */
+    private function findTjOperand($stream, $tjPos) {
+        // Scan backward from $tjPos for the closing `)` or `>`.
+        $closingPos = -1;
+        $closingChar = '';
+        for ($i = $tjPos - 1; $i >= 0; $i--) {
+            $c = $stream[$i];
+            if (preg_match('/\s/', $c)) continue;
+            if ($c === ')' || $c === '>') {
+                $closingPos = $i;
+                $closingChar = $c;
+            }
+            break;
+        }
+        if ($closingPos < 0) return null;
+
+        $shape = $closingChar === ')' ? 'literal' : 'hex';
+        $openChar = $shape === 'literal' ? '(' : '<';
+        $closeChar = $closingChar;
+
+        // Scan backward from $closingPos to find the matching opener.
+        // Literal strings can have nested () with escaping; we handle
+        // depth correctly for the common case. Hex strings can't nest.
+        if ($shape === 'hex') {
+            $openPos = strrpos(substr($stream, 0, $closingPos), '<');
+            if ($openPos === false) return null;
+            $hex = substr($stream, $openPos + 1, $closingPos - $openPos - 1);
+            $hex = preg_replace('/\s+/', '', $hex);
+            $bytes = @hex2bin($hex) ?: '';
+            return [$openPos, $closingPos + 1, $bytes, 'hex'];
+        } else {
+            $depth = 1;
+            $openPos = -1;
+            for ($i = $closingPos - 1; $i >= 0; $i--) {
+                $c = $stream[$i];
+                // Skip escaped chars: `\(`, `\)`, `\\`, etc.
+                if ($i > 0 && $stream[$i - 1] === '\\') {
+                    // But also check the backslash isn't itself escaped...
+                    // simpler: assume single-level escape (works for the
+                    // PoC fixture and most real-world PDFs).
+                    continue;
+                }
+                if ($c === ')') $depth++;
+                elseif ($c === '(') {
+                    $depth--;
+                    if ($depth === 0) { $openPos = $i; break; }
+                }
+            }
+            if ($openPos < 0) return null;
+            $literal = substr($stream, $openPos + 1, $closingPos - $openPos - 1);
+            $bytes = $this->unescapePdfLiteral($literal);
+            return [$openPos, $closingPos + 1, $bytes, 'literal'];
+        }
+    }
+
+    /**
+     * Resolve operand bytes to a Unicode string via the active font.
+     *
+     * @param string                                                                                  $bytes Operand bytes (raw).
+     * @param string                                                                                  $shape 'literal' or 'hex'.
+     * @param array{encoding: \ddn\sapp\FontEncoding, cmap: ?\ddn\sapp\CMap, baseFont: string}|null $info Font info or null.
+     *
+     * @return string Unicode (UTF-8); empty when the font can't resolve.
+     */
+    private function resolveOperandToUnicode($bytes, $shape, $info) {
+        // No font info: treat bytes as Latin-1 / ASCII passthrough (mirrors
+        // the byte-level PoC behaviour). This is the path that keeps the
+        // existing PoC verify gate green.
+        if ($info === null) {
+            return $bytes;
+        }
+
+        $encoding = $info['encoding'];
+        $cmap = $info['cmap'];
+
+        // Identity-H / -V: requires a CMap. Iterate 2 bytes at a time.
+        if ($encoding->isIdentityH() || $encoding->isIdentityV()) {
+            if ($cmap === null) return '';
+            $out = '';
+            $len = strlen($bytes);
+            $width = max(1, $cmap->cidWidth() ?: 2);
+            for ($i = 0; $i + $width <= $len; $i += $width) {
+                $cid = substr($bytes, $i, $width);
+                $u = $cmap->cidToUnicode($cid);
+                if ($u === '') return '';
+                $out .= $u;
+            }
+            return $out;
+        }
+
+        // Simple font: byte-at-a-time via FontEncoding, with CMap as override.
+        $out = '';
+        $len = strlen($bytes);
+        for ($i = 0; $i < $len; $i++) {
+            $cid = $bytes[$i];
+            if ($cmap !== null) {
+                $u = $cmap->cidToUnicode($cid);
+                if ($u !== '') { $out .= $u; continue; }
+            }
+            $u = $encoding->byteToUnicode(ord($cid));
+            if ($u === '') {
+                // Fallback: treat as Latin-1 passthrough.
+                $u = $cid;
+            }
+            $out .= $u;
+        }
+        return $out;
+    }
+
+    /**
+     * Encode a Unicode placeholder string back to operand bytes via
+     * the active font's forward map.
+     *
+     * @param string                                                                                  $unicode  UTF-8 placeholder.
+     * @param array{encoding: \ddn\sapp\FontEncoding, cmap: ?\ddn\sapp\CMap, baseFont: string}|null $info     Font info or null.
+     *
+     * @return string|null Operand bytes; null when the font can't encode every character.
+     */
+    private function encodeUnicodeViaFont($unicode, $info) {
+        // No font info: emit the bytes verbatim (Latin-1 / ASCII).
+        if ($info === null) return $unicode;
+
+        $encoding = $info['encoding'];
+        $cmap = $info['cmap'];
+
+        $isIdentity = $encoding->isIdentityH() || $encoding->isIdentityV();
+        $out = '';
+        // Walk Unicode codepoint by codepoint.
+        $chars = preg_split('//u', $unicode, -1, PREG_SPLIT_NO_EMPTY);
+        if ($chars === false) return null;
+
+        foreach ($chars as $ch) {
+            if ($isIdentity) {
+                if ($cmap === null) return null;
+                $cid = $cmap->unicodeToCid($ch);
+                if ($cid === null) return null;
+                $out .= $cid;
+            } else {
+                // Try CMap forward map first (preferred when present —
+                // it represents what the document's font actually has).
+                if ($cmap !== null) {
+                    $cid = $cmap->unicodeToCid($ch);
+                    if ($cid !== null) { $out .= $cid; continue; }
+                }
+                $byte = $encoding->unicodeToByte($ch);
+                if ($byte === null) return null;
+                $out .= chr($byte);
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Splice a placeholder into operand bytes at the location of $needle's
+     * match (in text space). Returns the new operand bytes; on a CID-split
+     * mismatch, records the diagnostic and returns the original bytes.
+     *
+     * @param string                                                                                  $operandBytes Current operand bytes.
+     * @param string                                                                                  $shape        'literal' or 'hex'.
+     * @param string                                                                                  $needle       Unicode needle.
+     * @param string                                                                                  $encodedPlaceholder Operand bytes for the placeholder.
+     * @param array{encoding: \ddn\sapp\FontEncoding, cmap: ?\ddn\sapp\CMap, baseFont: string}|null $info         Font info.
+     * @param array                                                                                   $stats        Diagnostic accumulator (by-ref).
+     * @param int                                                                                     $oid          Object id.
+     *
+     * @return string New operand bytes.
+     */
+    private function spliceOperand($operandBytes, $shape, $needle, $encodedPlaceholder, $info, array &$stats, $oid) {
+        // Walk the operand byte-by-byte (or CID-by-CID for Identity-H)
+        // building (text_offset → byte_offset) and (byte_offset → text_offset)
+        // indices. Then locate the needle in the resolved text and
+        // splice at the byte offsets.
+        $isIdentity = ($info !== null) &&
+            ($info['encoding']->isIdentityH() || $info['encoding']->isIdentityV());
+        $cmap = $info['cmap'] ?? null;
+        $encoding = $info['encoding'] ?? null;
+        $width = $isIdentity ? max(1, $cmap !== null ? $cmap->cidWidth() : 2) : 1;
+
+        $textBuffer = '';
+        $byteOffsets = [];  // byteOffsets[i] = start byte offset of the i-th CID
+
+        $len = strlen($operandBytes);
+        for ($i = 0; $i + $width <= $len; $i += $width) {
+            $cid = substr($operandBytes, $i, $width);
+            $byteOffsets[] = $i;
+            $u = '';
+            if ($cmap !== null) {
+                $u = $cmap->cidToUnicode($cid);
+            }
+            if ($u === '' && $encoding !== null && !$isIdentity) {
+                $u = $encoding->byteToUnicode(ord($cid));
+            }
+            if ($u === '' && !$isIdentity) {
+                // Latin-1 fallback for simple fonts.
+                $u = $cid;
+            }
+            $textBuffer .= $u;
+        }
+        $byteOffsets[] = $len;  // sentinel
+
+        // Locate needle in textBuffer.
+        $matchPos = strpos($textBuffer, $needle);
+        if ($matchPos === false) return $operandBytes;
+
+        // Translate text offset to byte offset. CID-split: needle's start
+        // or end may fall in the INTERIOR of a CID's resolved text (when
+        // CMap maps a single CID to a multi-codepoint sequence). In that
+        // case, skip + diagnose.
+        $matchEnd = $matchPos + strlen($needle);
+
+        $accum = 0;
+        $startByte = -1; $endByte = -1;
+        for ($i = 0; $i < count($byteOffsets) - 1; $i++) {
+            $cidBytes = substr($operandBytes, $byteOffsets[$i], $width);
+            $u = '';
+            if ($cmap !== null) $u = $cmap->cidToUnicode($cidBytes);
+            if ($u === '' && $encoding !== null && !$isIdentity) {
+                $u = $encoding->byteToUnicode(ord($cidBytes));
+            }
+            if ($u === '' && !$isIdentity) $u = $cidBytes;
+
+            $cidStart = $accum;
+            $cidEnd = $accum + strlen($u);
+
+            if ($cidStart === $matchPos) {
+                $startByte = $byteOffsets[$i];
+            } elseif ($cidStart < $matchPos && $cidEnd > $matchPos) {
+                // Needle starts inside this CID's interior — CID split.
+                $stats['cid_split_mismatch'][$oid][$needle] = $byteOffsets[$i];
+                return $operandBytes;
+            }
+            if ($cidEnd === $matchEnd) {
+                $endByte = $byteOffsets[$i + 1];
+                break;
+            } elseif ($cidStart < $matchEnd && $cidEnd > $matchEnd) {
+                $stats['cid_split_mismatch'][$oid][$needle] = $byteOffsets[$i];
+                return $operandBytes;
+            }
+            $accum = $cidEnd;
+        }
+
+        if ($startByte < 0 || $endByte < 0) return $operandBytes;
+
+        // Splice.
+        return substr($operandBytes, 0, $startByte)
+             . $encodedPlaceholder
+             . substr($operandBytes, $endByte);
+    }
+
+    /**
+     * Apply PDF literal-string escape sequences to a raw bytestring.
+     *
+     * Reverse of `unescapePdfLiteral`. Escapes `\\`, `(`, `)`, plus
+     * non-printable bytes via octal sequences.
+     *
+     * @param string $bytes Raw bytes.
+     *
+     * @return string Escaped literal (without surrounding parens).
+     */
+    private function escapePdfLiteral($bytes) {
+        $out = '';
+        $len = strlen($bytes);
+        for ($i = 0; $i < $len; $i++) {
+            $c = $bytes[$i];
+            $o = ord($c);
+            if ($c === '\\' || $c === '(' || $c === ')') {
+                $out .= '\\' . $c;
+            } elseif ($o < 0x20 || $o >= 0x7F) {
+                $out .= '\\' . str_pad(decoct($o), 3, '0', STR_PAD_LEFT);
+            } else {
+                $out .= $c;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Decode PDF literal-string escape sequences.
+     *
+     * Handles: `\n \r \t \b \f \\ \( \) \ooo` (octal, 1-3 digits).
+     *
+     * @param string $literal Escaped literal (without surrounding parens).
+     *
+     * @return string Raw bytes.
+     */
+    private function unescapePdfLiteral($literal) {
+        $out = '';
+        $len = strlen($literal);
+        $i = 0;
+        while ($i < $len) {
+            $c = $literal[$i];
+            if ($c !== '\\') { $out .= $c; $i++; continue; }
+            if ($i + 1 >= $len) break;
+            $next = $literal[$i + 1];
+            switch ($next) {
+                case 'n': $out .= "\n"; $i += 2; break;
+                case 'r': $out .= "\r"; $i += 2; break;
+                case 't': $out .= "\t"; $i += 2; break;
+                case 'b': $out .= "\x08"; $i += 2; break;
+                case 'f': $out .= "\f"; $i += 2; break;
+                case '\\': case '(': case ')': $out .= $next; $i += 2; break;
+                default:
+                    // Octal escape.
+                    if (ctype_digit($next)) {
+                        $oct = '';
+                        $j = $i + 1;
+                        while ($j < $len && ctype_digit($literal[$j]) && strlen($oct) < 3) {
+                            $oct .= $literal[$j]; $j++;
+                        }
+                        $out .= chr(intval($oct, 8));
+                        $i = $j;
+                    } else {
+                        // Unknown escape: skip the backslash.
+                        $out .= $next; $i += 2;
+                    }
+                    break;
+            }
+        }
+        return $out;
     }
 
     /**
