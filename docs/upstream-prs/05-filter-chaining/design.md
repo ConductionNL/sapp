@@ -86,3 +86,22 @@ This keeps the type discipline tight and gives a clear error path on malformed P
 | `decodeOne` swallows a filter-specific error that the old switch didn't | Low | Every error path runs through `p_error`; behaviour matches the old switch's "unknown compression method" |
 | Maintainer prefers the registry abstraction now | Medium | Offer in the issue's "Ask"; defer is fine but documented |
 | Parallel-array DecodeParms edge cases (mismatched length, embedded nulls) | Medium | Spec REQ-04 covers normaliser semantics; unit-test all three malformed-input branches |
+
+
+---
+
+## Implementation note (shipped 2026-05-27 on `feat/filter-chain-dispatch`)
+
+The dispatcher landed on the ConductionNL fork's `work/text-replacement` branch via `feat/filter-chain-dispatch`. Canonical contract lives in `openspec/changes/feat-filter-chain-dispatch/` (proposal, design with decisions D1–D6, spec with REQ-1 through REQ-5, tasks). Method names as shipped (all `protected static` on `PDFObject`):
+
+- `normalise_filter_chain($filterValue): string[]` — coerces `/Filter` (string-form, `PDFValueList` array-form, missing, empty) to a flat array of filter-name strings.
+- `normalise_decode_parms_chain($parmsValue, int $chainLength): array` — coerces `/DecodeParms` (single dict, `PDFValueList` of dicts/null, missing) to a fixed-length positional array; trailing missing entries → `null`.
+- `build_flate_params($parmsForThisFilter): array` — papers over the optional `/DecodeParms` entries with PDF 1.7 default values (Columns=0, Predictor=1, BitsPerComponent=8, Colors=1) for the existing `FlateDecode` static helper.
+- `apply_filter_chain_decode($bytes, array $filters, array $params): string|false` — applies filters in FORWARD order (REQ-1). Unknown filter name → `p_error()` + return `false` (REQ-5).
+- `apply_filter_chain_encode($bytes, array $filters, array $params): string|false` — applies filters in REVERSE order (REQ-2). Same failure semantics.
+
+`PDFObject::get_stream` / `set_stream` now normalise + delegate to the chain dispatcher when `$raw === false`; they preserve the original `/Filter` shape on write-back (D2) and leave `_stream` + `Length` unchanged on chain failure (D4).
+
+PR `#01`–`#04` (ASCIIHex / RunLength / ASCII85 / LZW) attach to this dispatcher by adding `case` arms inside `apply_filter_chain_decode` / `apply_filter_chain_encode` — no further structural changes needed.
+
+Verification: `examples/poc-filter-chain-roundtrip.php` exits 0 covering all 5 REQs; the existing `examples/poc-replace-text.php` still exits 0 (single-FlateDecode string-form path unchanged).
