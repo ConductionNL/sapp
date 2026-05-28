@@ -31,6 +31,7 @@ use ddn\sapp\PDFObject;
 use ddn\sapp\pdfvalue\PDFValueObject;
 use ddn\sapp\pdfvalue\PDFValueList;
 use ddn\sapp\pdfvalue\PDFValueType;
+use ddn\sapp\pdfvalue\PDFValueSimple;
 
 $failures = [];
 
@@ -99,6 +100,41 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
 }
 
 /* ---------------------------------------------------------------- *
+ * REQ-3 — /DecodeParms positional routing
+ *
+ * Single-filter chain with explicit /DecodeParms. The dispatcher must
+ * walk the parallel parms array and hand the per-filter dict to the
+ * decoder. With Predictor=1 the PNG predictor is a no-op so the
+ * round-trip is byte-for-byte clean even though /DecodeParms is
+ * present — this is the smoke-test path. A trailing-null entry on
+ * /DecodeParms must be tolerated; an under-length array must be
+ * tolerated.
+ * ---------------------------------------------------------------- */
+{
+    $plaintext = "REQ-3 smoke test — Predictor=1 + explicit /Columns 4";
+
+    $filterList = new PDFValueList();
+    $filterList->push(new PDFValueType('FlateDecode'));
+
+    // /DecodeParms [<</Predictor 1 /Columns 4>>] — single-element
+    // parallel array with explicit no-op predictor.
+    $parmsDict = new PDFValueObject();
+    $parmsDict['Predictor'] = new PDFValueSimple(1);
+    $parmsDict['Columns'] = new PDFValueSimple(4);
+    $parmsList = new PDFValueList();
+    $parmsList->push($parmsDict);
+
+    $obj = buildObj($filterList);
+    $obj->get_value()['DecodeParms'] = $parmsList;
+    $obj->set_stream($plaintext, false);
+
+    $decoded = $obj->get_stream(false);
+    if ($decoded !== $plaintext) {
+        $failures[] = "REQ-3 (/DecodeParms positional smoke test): round-trip mismatch";
+    }
+}
+
+/* ---------------------------------------------------------------- *
  * REQ-1 (Empty array /Filter) — MUST be treated as no filtering
  * ---------------------------------------------------------------- */
 {
@@ -131,7 +167,11 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
     $originalCompressed = (string) gzcompress("doesn't matter — won't decode through the unknown filter");
 
     $unknownChain = new PDFValueList();
-    $unknownChain->push(new PDFValueType('ASCIIHexDecode')); // ships in PR #01 — currently unknown
+    // Use a deliberately-fake filter name so this test stays valid as
+    // PRs #01-#04 land real implementations of ASCIIHex / ASCII85 /
+    // RunLength / LZW. The dispatcher's fail-safe path is what's
+    // under test, not any particular filter's availability.
+    $unknownChain->push(new PDFValueType('SappTestUnknownFilter'));
     $unknownChain->push(new PDFValueType('FlateDecode'));
 
     $obj = buildObj($unknownChain, $originalCompressed);
@@ -142,9 +182,13 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
     $decoded = $obj->get_stream(false);
     ob_end_clean();
 
-    // REQ-5: get_stream returns the raw stream when a chain filter is unknown.
-    if ($decoded !== $originalCompressed) {
-        $failures[] = "REQ-5: get_stream did not return raw _stream on unknown filter (got " . strlen((string) $decoded) . " bytes, expected " . strlen($originalCompressed) . ")";
+    // REQ-5: get_stream returns `false` on unknown chain filter, matching
+    // upstream's pre-refactor `return p_error(...)` semantics. Callers
+    // using the `if ($decoded === false) continue;` idiom (e.g.
+    // PDFDoc::replace_text_in_document's not-is_string guard) get the
+    // skip behaviour they expect.
+    if ($decoded !== false) {
+        $failures[] = "REQ-5: get_stream did not return false on unknown filter (got " . var_export($decoded, true) . ")";
     }
 
     // REQ-5: set_stream leaves _stream + Length untouched on unknown filter.

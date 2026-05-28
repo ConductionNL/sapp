@@ -28,10 +28,12 @@ When `PDFObject::set_stream($plaintext, $raw = false)` is called on an object wh
 - **WHEN** `set_stream("BT...ET", false)` is called on an object with `/Filter [/ASCIIHexDecode /FlateDecode]`
 - **THEN** the resulting `_stream` MUST equal `ascii_hex_envelope(gzcompress("BT...ET"))` and `_value['Length']` MUST equal `strlen($_stream)` after encoding
 
-#### Scenario: Encode-decode round-trip is lossless
+#### Scenario: Encode-decode round-trip is lossless (Predictor absent or = 1)
 
-- **WHEN** `set_stream($P, false)` is called on an array-form-`/Filter` object, then `get_stream(false)` is called on the same object
-- **THEN** the value returned by `get_stream(false)` MUST equal `$P` byte-for-byte
+- GIVEN an array-form-`/Filter` object with `/DecodeParms` either absent OR carrying `Predictor` value 1 for every chain position (i.e. the no-op-predictor case)
+- WHEN `set_stream($P, false)` is invoked on the object, then `get_stream(false)` is invoked on the same object
+- THEN the value returned by `get_stream(false)` MUST equal `$P` byte-for-byte
+- AND for chains that include a non-trivial predictor (`Predictor ≥ 10`), round-trip losslessness is **out of scope** of this change — the encode path applies `gzcompress` only and does not run the PNG filter encoder. A follow-up change (`feat-flate-predictor-encode`) ships the symmetric encode-side predictor application; until then, callers MUST NOT rely on byte-for-byte round-trip when a PNG predictor is in play.
 
 ### Requirement: `/DecodeParms` array SHALL be applied positionally per filter
 
@@ -78,8 +80,9 @@ If any filter name in `/Filter` is not implemented, the dispatcher MUST log via 
 - **AND** `$this->_value['Length']` MUST remain unchanged
 - **AND** the method MUST NOT throw
 
-#### Scenario: Unknown filter on get_stream returns the raw stream
+#### Scenario: Unknown filter on get_stream returns false
 
-- **WHEN** `get_stream(false)` is called on an object with `/Filter [/UnknownFilter /FlateDecode]`
-- **THEN** `p_error()` MUST be called identifying the unknown filter
-- **AND** the return value MUST equal `$this->_stream` (the raw, undecoded bytes)
+- GIVEN an object with `/Filter [/UnknownFilter /FlateDecode]`
+- WHEN `get_stream(false)` is invoked
+- THEN `p_error()` MUST be called identifying the unknown filter
+- AND the return value MUST be `false` (matching upstream's pre-refactor `return p_error(...)` semantics — `p_error` defaults to returning `false`)

@@ -299,8 +299,14 @@ class PDFObject implements ArrayAccess {
      */
     protected static function build_flate_params($parmsForThisFilter) {
         $parms = ($parmsForThisFilter === null) ? [] : $parmsForThisFilter;
+        // PDF 1.7 §7.4.4.3 Table 8 defaults — `Columns=1`, NOT 0. The
+        // wrong default is hidden when Predictor=1 (the unfilter loop
+        // short-circuits before consulting Columns), but the moment a
+        // PNG-predicted stream lands without an explicit /Columns
+        // entry, `Columns=0` would drive the row-stride loop into an
+        // empty/infinite buffer.
         return [
-            "Columns"          => $parms['Columns']          ?? new PDFValueSimple(0),
+            "Columns"          => $parms['Columns']          ?? new PDFValueSimple(1),
             "Predictor"        => $parms['Predictor']        ?? new PDFValueSimple(1),
             "BitsPerComponent" => $parms['BitsPerComponent'] ?? new PDFValueSimple(8),
             "Colors"           => $parms['Colors']           ?? new PDFValueSimple(1),
@@ -407,11 +413,14 @@ class PDFObject implements ArrayAccess {
 
         $decoded = self::apply_filter_chain_decode($this->_stream, $filters, $params);
         if ($decoded === false) {
-            // Chain failed (unknown filter or codec error). Mirror the
-            // pre-refactor behaviour: the failing arm already emitted
-            // `p_error`; we return the raw stream so callers can detect
-            // the mismatch without crashing.
-            return $this->_stream;
+            // Chain failed (unknown filter or codec error). The
+            // pre-refactor behaviour was `return p_error(...)`, and
+            // `p_error` defaults its `$retval` to `false` — so legacy
+            // callers using the `if ($decoded === false) continue;`
+            // idiom (e.g. `PDFDoc::replace_text_in_document`) get the
+            // same skip semantics they did before the dispatcher
+            // refactor. The failing arm already emitted `p_error`.
+            return false;
         }
 
         return $decoded;
