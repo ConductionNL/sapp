@@ -36,9 +36,9 @@ The 32-bit big-endian integer never exceeds `2^32 - 1`. PHP's `int` type is at l
 
 The encoder emits `z` only when 4 consecutive zero bytes are aligned on a group boundary. Unaligned zero runs go through the standard 5-char encoding. This matches Adobe's de-facto encoding behaviour and keeps the implementation simple.
 
-### D4 — Decode rejects illegal characters via `p_error` + raw input return
+### D4 — Decode rejects spec violations via `p_error` + `false` return
 
-Characters outside `!..u` plus `z` plus whitespace plus the EOD bytes `~>` cause `p_error()` and a return of the raw input. Same convention as the other filters.
+Spec-violations — illegal character (codepoint outside `!..u`), `z` mid-group, `~` not paired with `>` as EOD, 1-char trailing partial group (§7.4.3 requires `2 ≤ k ≤ 4`), overflow beyond `2^32 - 1`, or PCRE compile failure on the whitespace-strip regex — cause `p_error()` and a return of `false`. This matches the chain dispatcher's `=== false` short-circuit contract (so downstream filters never see partial output), and aligns with the same fix applied to ASCIIHexDecode and RunLengthDecode in the predecessor PRs.
 
 ### D5 — Decode tolerates missing EOD (Adobe-compatible)
 
@@ -46,7 +46,7 @@ If the stream ends without a `~>` marker, the decoder finishes the last partial 
 
 ## Risks / Trade-offs
 
-- **Risk**: A 5-char group might overflow `2^32 - 1` if all 5 chars are at their maximum value (`uuuuu` = `85^4 * 84 + ... + 84 = 4294967295`). → **Mitigation**: that's exactly `2^32 - 1`, the maximum representable value; PHP's int handles it. Groups beyond this value (`uuuu\x76` would compute to > `2^32`) are spec-illegal — the decoder fails them via the `p_error` path.
+- **Risk**: A 5-char group might overflow `2^32 - 1`. → **Mitigation**: the spec-imposed maximum is `s8W-!` = `0xFFFFFFFF` = `2^32 - 1`. Many other 5-char strings in the `!..u` alphabet compute higher and are spec-illegal — notably `uuuuu` arithmetically yields `84*(85^4 + 85^3 + 85^2 + 85 + 1)` = 4,437,053,124, which is 142,085,829 above the cap. The decoder rejects any group whose computed value exceeds `2^32 - 1` via the `p_error` + `return false` path. PHP's 64-bit `int` (guaranteed by the upstream composer constraint on any supported platform) handles the arithmetic without overflow.
 
 - **Trade-off**: Greedy z-encoding leaves a few bytes on the floor when zero runs straddle group boundaries. → **Mitigation**: documented; in practice this matters only for image data which we don't anonymise.
 

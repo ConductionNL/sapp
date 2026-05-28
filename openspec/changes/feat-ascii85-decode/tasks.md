@@ -11,7 +11,7 @@
 - [x] 2.3 Process `z` shortcut as 4 zero bytes
 - [x] 2.4 Process 5-char groups as base-85 integers, big-endian to 4 bytes
 - [x] 2.5 Handle trailing partial group with `u` padding
-- [x] 2.6 Fail-safe on illegal characters via `p_error()`
+- [x] 2.6 Fail-safe via `p_error()` + `return false` on any spec violation: illegal character (outside `!..u` plus `z` plus whitespace plus `~>` EOD), `z` mid-group, `~` not paired with `>`, 1-char trailing partial group (§7.4.3 requires `2 ≤ k ≤ 4`), overflow beyond `2^32 - 1` (max valid 5-char group is `s8W-!` — NOT `uuuuu` which exceeds the cap), or PCRE compile failure
 
 ## 3. Encode helper
 
@@ -23,15 +23,16 @@
 
 ## 4. Chain-dispatch integration
 
-- [x] 4.1 Add `case '/ASCII85Decode'` arms in both `apply_filter_chain_decode` and `apply_filter_chain_encode`
+- [x] 4.1 Add `case 'ASCII85Decode'` arms in both `apply_filter_chain_decode` and `apply_filter_chain_encode` (note: dispatcher strips leading `/` from filter names — case label is the bare name without slash)
 
 ## 5. Tests / verification
 
 - [x] 5.1 Round-trip fixture `examples/poc-filter-roundtrip-ascii85.php`: 1024-byte buffer including 4-zero-byte runs (exercises `z` shortcut)
 - [x] 5.2 Verify `examples/poc-replace-text.php` still exits 0
-- [x] 5.3 Negative test: illegal character → `p_error` + unchanged
-- [x] 5.4 Chain test `[/ASCII85Decode /FlateDecode]` round-trip
-- [x] 5.5 Adobe-tolerance test: input with leading `<~` decodes correctly
+- [x] 5.3 Negative tests (each MUST return `false`): illegal char `{`, `~` mid-stream, `z` mid-group, 1-char trailing partial group `87cURD~>`, overflow guard `tttt~>` (yields 4,384,231,064 > 2^32-1)
+- [x] 5.4 Chain test `[/ASCII85Decode /FlateDecode]` round-trip + chain-failure-propagation test (outer ASCII85 illegal char MUST short-circuit before inner Flate runs)
+- [x] 5.5 Adobe-tolerance test: input with leading `<~` decodes correctly; also `<~~>` and bare `~>` decode to empty string
+- [x] 5.6 Boundary coverage: round-trip for every partial-group residue n=1..9 (covers (4k, 4k+1, 4k+2, 4k+3) boundary between full-group and partial-group paths)
 
 ## 6. Upstream-PR draft
 
@@ -40,7 +41,7 @@
 
 ## 7. Quality gate
 
-- [x] 7.1 PHP 7.4 compatibility; verify int is 32-bit-or-wider on target platform
+- [x] 7.1 PHP 7.4 compatibility; requires 64-bit PHP ints (composer constraint effectively guarantees this on supported platforms; defensive 32-bit masking removed — dead on 64-bit and broken on 32-bit)
 - [x] 7.2 No new composer dependencies
 - [x] 7.3 snake_case discipline
 
