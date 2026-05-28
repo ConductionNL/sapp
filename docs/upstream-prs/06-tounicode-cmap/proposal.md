@@ -34,3 +34,7 @@ This PR adds the `FontEncodingResolver` that text-replacement code (PR #08) need
 - **Unlocks:** the flagship `replaceTextInDocument()` API (PR #08).
 - **Scope of the parser:** covers `begincodespacerange`, `beginbfchar`, `beginbfrange` operators including the array-form for non-contiguous range mappings. Defers `begincidchar`, `begincidrange` (used by non-Identity composite fonts; rare) to a follow-up.
 - **Out of scope:** font glyph metrics (we don't need to know what each glyph looks like — only which Unicode it maps to); font subsetting analysis (we don't need to know which glyphs are present — the substitution map either matches or doesn't); CFF/Type1C glyph access (we work at the encoding-table level, not the glyph-outline level).
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-tounicode-cmap/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/tounicode-cmap-resolution/spec.md`).
