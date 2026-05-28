@@ -10,7 +10,7 @@ Upstream sapp's `PDFObject::set_stream` / `PDFObject::get_stream` hard-code a si
 - Refactor `PDFObject::get_stream($raw)` symmetrically: array form decodes in FORWARD order (outermost-first).
 - Handle the parallel `/DecodeParms` array shape (one entry per filter; `null` permitted as a placeholder for filters without parameters per PDF 1.7 §7.4.1 Table 5).
 - Unknown filter names in the chain emit a `p_error()` warning (matches upstream's existing convention for unsupported predictors / colours / bit-counts) and leave the stream unchanged so the caller can detect the failure mode.
-- No new filter implementations land in this change — that's PR `#01`–`#04` territory. This change is purely the dispatch surface.
+- No new filter implementations land in this change — that's upstream-PR #01–`#04` territory. This change is purely the dispatch surface.
 
 ## Capabilities
 

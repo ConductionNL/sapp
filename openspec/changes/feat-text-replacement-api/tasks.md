@@ -33,7 +33,7 @@
 ## 6. Tests / verification
 
 - [ ] 6.1 Round-trip on `examples/poc-fixture-subset-missing-chars.pdf`: needle replaced via fallback, placeholder renders in Helvetica
-- [ ] 6.2 Idempotency test: two consecutive `replaceTextInDocument` calls on the same `PDFDoc` (D2 / OQ1 from PR `#06`)
+- [ ] 6.2 Idempotency test: two consecutive `replaceTextInDocument` calls on the same `PDFDoc` (D2 / OQ1 from upstream-PR #06)
 - [ ] 6.3 Collision test: pre-existing `/F-anonymisation-fallback` resource → injector picks the next variant
 - [ ] 6.4 Inherited-resources promotion test: page without own `/Resources` → fallback fires correctly without breaking siblings
 - [ ] 6.5 Verify ALL prior PoC fixtures still exit 0 (no fallback used on WinAnsi or Identity-H-with-encodable-placeholder cases)
