@@ -41,3 +41,7 @@
 - [ ] 6.2 No new dependencies — pure PHP.
 - [ ] 6.3 REQ-01 through REQ-07 each have a passing verification step.
 - [ ] 6.4 REQ-07 performance check (100 KB content stream).
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-tj-flattening/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/tj-flattening/spec.md`). Key as-shipped facts: D2 split shape preserved (leading TJ array + placeholder Tj + trailing TJ array per match boundary); multi-match in same TJ supported via iterative re-resolve loop; numeric tokenizer rejects scientific notation per PDF 1.7 §7.3.3; odd-length hex padded with `0` per §7.3.4.3; comments + spec-defined whitespace honoured inside TJ arrays.

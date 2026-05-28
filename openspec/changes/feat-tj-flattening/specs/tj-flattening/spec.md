@@ -111,6 +111,53 @@ If a needle's match would start or end in the interior of a multi-codepoint CID 
 - WHEN a TJ fragment contains a single CID resolving to `"fi"` and the needle is `"f"` (would split the CID)
 - THEN the substitution MUST NOT fire and a `cid_split_mismatch` diagnostic MUST be added
 
+### REQ-005: TJ parser SHALL adhere to PDF 1.7 tokenisation rules
+
+The TJ array content parser MUST honour the spec-defined byte alphabet for each token type:
+
+1. Whitespace per PDF 1.7 §7.2.3 Table 1: NUL, HT, LF, FF, CR, SP only (no `\v` etc).
+2. `%`-to-end-of-line comments per §7.2.4 MUST be treated as whitespace-equivalent and skipped.
+3. Numeric Objects per §7.3.3: ONLY `-+.0-9` are valid. Exponent notation (`e`/`E`) MUST NOT be accepted in the numeric tokenizer — accepting it would let a producer's `e` glyph token (after a hex CID `<65>`) be swallowed as part of a number and desync the byte-offset alignment.
+4. Hexadecimal strings per §7.3.4.3: odd-length hex MUST be implicitly padded with a trailing `0`; the parser MUST NOT silently drop the unpaired character.
+
+#### Scenario: Numeric tokenizer rejects exponent notation
+
+- GIVEN a TJ array `[<65> 1e2 (foo)]` where the producer intended `1e2` to be a glyph-show + kerning sequence (not the IEEE-style 100)
+- WHEN `parseTjArrayContent` is invoked
+- THEN the numeric tokenizer MUST stop at the `e` and emit `1` as the kerning value; the `e2` MUST be classed as an unexpected token and the parse MUST bail (return null)
+
+#### Scenario: Odd-length hex padded with trailing zero
+
+- GIVEN a TJ array containing `<41B>` (3 hex digits)
+- WHEN `parseTjArrayContent` is invoked
+- THEN the fragment MUST decode to the 2-byte string `\x41\xB0` (the trailing `B` paired with implicit `0`)
+
+#### Scenario: Comments inside TJ arrays are whitespace-equivalent
+
+- GIVEN a TJ array containing `(A) % kerning suppressed for layout\n -2 (B)`
+- WHEN `parseTjArrayContent` is invoked
+- THEN the parser MUST skip the comment and emit `[text:A, kern:-2, text:B]`
+
+### REQ-006: Multiple matches in the same TJ SHALL each be spliced
+
+When a single TJ array contains multiple matches (multiple needles OR the same needle twice across different fragment spans), the splicer MUST process all of them in one pass — earlier code returned on the first match and silently under-counted `replacements_per_needle`.
+
+#### Scenario: Two needles match in the same TJ
+
+- GIVEN a TJ array whose concatenated text is `"Jan Jansen and Karel Karelsen"` (kerning split arbitrarily across fragments) and substitutions `["Jan Jansen" => "[A]", "Karel Karelsen" => "[B]"]`
+- WHEN `processTjArray` is invoked
+- THEN the output MUST contain BOTH `[A]` and `[B]` Tj operators
+- AND `replacements_per_needle["Jan Jansen"]` MUST equal 1
+- AND `replacements_per_needle["Karel Karelsen"]` MUST equal 1
+- AND `tj_arrays_modified` MUST equal 1 (one TJ modified, two splices in it)
+
+#### Scenario: Same needle twice in the same TJ
+
+- GIVEN a TJ array whose concatenated text is `"Jan Jansen and Jan Jansen"` and substitution `["Jan Jansen" => "[A]"]`
+- WHEN `processTjArray` is invoked
+- THEN the output MUST contain TWO `[A]` Tj operators
+- AND `replacements_per_needle["Jan Jansen"]` MUST equal 2
+
 ## MODIFIED Requirements
 
 ### REQ-001: replaceTextInDocument diagnostic surface

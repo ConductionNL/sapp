@@ -69,3 +69,7 @@ The flattener doesn't track which font is active at any given TJ operator. It re
 | Off-by-one in operand-stack walking | Medium | Test with TJ operators surrounded by various other operators (BT/ET boundaries, q/Q states, multiple Tj/TJ in a row) |
 | Kerning loss has unexpected visual impact on a Woo PDF | Low | Document the trade-off; the consumer can choose to skip the flattener for kerning-sensitive use cases |
 | Performance — content streams can be large (multi-MB for image-heavy PDFs) | Low | Tokenisation is single-pass linear; profile and confirm O(n) on a realistic input |
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-tj-flattening/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/tj-flattening/spec.md`). Key as-shipped facts: D2 split shape preserved (leading TJ array + placeholder Tj + trailing TJ array per match boundary); multi-match in same TJ supported via iterative re-resolve loop; numeric tokenizer rejects scientific notation per PDF 1.7 §7.3.3; odd-length hex padded with `0` per §7.3.4.3; comments + spec-defined whitespace honoured inside TJ arrays.

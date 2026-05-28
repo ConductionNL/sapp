@@ -822,6 +822,7 @@ class PDFDoc extends Buffer {
             'cid_split_mismatch'      => [],
             'encoding_dict_unhandled' => [],
             'contents_array_pages'    => [],
+            'tj_arrays_modified'      => 0,
         ];
 
         $fontContext = $this->buildFontContext();
@@ -962,23 +963,38 @@ class PDFDoc extends Buffer {
         // through the active font and run substitutions in text space.
         while ($pos < $len) {
             // Look ahead for the next operator of interest. We scan for
-            // either Tj / Tf, finding whichever comes first.
+            // Tj / Tf / TJ, finding whichever comes first.
             $tjPos = $this->findNextOperator($stream, $pos, 'Tj');
             $tfPos = $this->findNextOperator($stream, $pos, 'Tf');
+            $bigTjPos = $this->findNextOperator($stream, $pos, 'TJ');
 
-            // Pick the earlier match (if any).
-            $next = -1;
-            $nextOp = '';
-            if ($tjPos >= 0 && ($tfPos < 0 || $tjPos < $tfPos)) {
-                $next = $tjPos; $nextOp = 'Tj';
-            } elseif ($tfPos >= 0) {
-                $next = $tfPos; $nextOp = 'Tf';
-            }
+            // Pick the earliest match (if any).
+            $candidates = [];
+            if ($tjPos >= 0)     $candidates[] = [$tjPos, 'Tj'];
+            if ($tfPos >= 0)     $candidates[] = [$tfPos, 'Tf'];
+            if ($bigTjPos >= 0)  $candidates[] = [$bigTjPos, 'TJ'];
 
-            if ($next < 0) {
-                // No more operators of interest; copy the rest.
+            if (count($candidates) === 0) {
                 $output .= substr($stream, $pos);
                 break;
+            }
+            usort($candidates, function ($a, $b) { return $a[0] - $b[0]; });
+            [$next, $nextOp] = $candidates[0];
+
+            if ($nextOp === 'TJ') {
+                $fontInfo = ($activeFont !== null) ? ($pageFonts[$activeFont] ?? null) : null;
+                $tjResult = $this->processTjArray($stream, $next, $pos, $substitutions, $fontInfo, $oid, $stats);
+                if ($tjResult !== null) {
+                    [$preChunk, $replacement, $opEnd] = $tjResult;
+                    $output .= $preChunk . $replacement;
+                    $pos = $opEnd;
+                    continue;
+                }
+                // Fall-through: couldn't parse; copy through.
+                $opEnd = $next + 2;
+                $output .= substr($stream, $pos, $opEnd - $pos);
+                $pos = $opEnd;
+                continue;
             }
 
             if ($nextOp === 'Tf') {
@@ -1086,6 +1102,379 @@ class PDFDoc extends Buffer {
         }
 
         return $output;
+    }
+
+    /**
+     * Process a TJ array operator: parse the `[...]` operand, match
+     * needles against the concatenated text-space view, and splice
+     * placeholders preserving outside-the-match kerning.
+     *
+     * Returns null when the array can't be parsed; otherwise a tuple
+     * `[preChunk, replacement, opEndOffset]` where:
+     *   - preChunk: bytes from `$copyFrom` up to the `[` of the TJ operand
+     *   - replacement: the new operator(s) to emit in place of the
+     *                  original `[...] TJ` (could be a single `(p) Tj`,
+     *                  a pair of `[...] TJ ... Tj`, or three operators
+     *                  per D2's middle-match case)
+     *   - opEndOffset: byte offset just after the original `TJ` operator
+     *
+     * Per PR #07 design D2, four splice shapes per match position:
+     *   - Full match → `(placeholder) Tj`
+     *   - Prefix match → `(placeholder) Tj [<remaining>] TJ`
+     *   - Suffix match → `[<leading>] TJ (placeholder) Tj`
+     *   - Middle match → `[<leading>] TJ (placeholder) Tj [<trailing>] TJ`
+     *
+     * Matches whose start or end does NOT align with a TJ fragment
+     * boundary are skipped + recorded as `cid_split_mismatch` (the
+     * same diagnostic key as the CID-interior-split case in PR #06).
+     *
+     * @param string                $stream        Decoded content stream.
+     * @param int                   $tjPos         Byte offset of the `TJ` operator.
+     * @param int                   $copyFrom      Byte offset from which to copy unchanged into preChunk.
+     * @param array<string, string> $substitutions Needle → placeholder.
+     * @param array|null            $fontInfo      Active font info.
+     * @param int                   $oid           Object id (diagnostic).
+     * @param array                 $stats         Diagnostic accumulator (by-ref).
+     *
+     * @return array{0:string,1:string,2:int}|null
+     */
+    private function processTjArray($stream, $tjPos, $copyFrom, array $substitutions, $fontInfo, $oid, array &$stats) {
+        // Find the `]` immediately preceding the TJ operator (skip whitespace).
+        $closeBracket = -1;
+        for ($i = $tjPos - 1; $i >= 0; $i--) {
+            $c = $stream[$i];
+            if (preg_match('/\s/', $c)) continue;
+            if ($c === ']') { $closeBracket = $i; break; }
+            return null;  // unexpected byte; bail to fall-through
+        }
+        if ($closeBracket < 0) return null;
+
+        // Find the matching `[` (counting depth-1 only — TJ arrays
+        // don't contain nested arrays per PDF 1.7 §9.4.3).
+        $openBracket = -1;
+        for ($i = $closeBracket - 1; $i >= 0; $i--) {
+            $c = $stream[$i];
+            if ($c === '[') { $openBracket = $i; break; }
+            if ($c === ']') return null;  // nested — out of spec, bail
+        }
+        if ($openBracket < 0) return null;
+
+        $arrayContent = substr($stream, $openBracket + 1, $closeBracket - $openBracket - 1);
+        $entries = $this->parseTjArrayContent($arrayContent);
+        if ($entries === null) return null;
+
+        // Iteratively splice each match. Outer loop continues until no
+        // remaining substitution finds any match in the (possibly already
+        // modified) concatenated text — this addresses the multi-match
+        // regression: previously the function returned on the first hit,
+        // missing further occurrences (multiple needles OR the same
+        // needle twice across kerning-split fragments inside one TJ).
+        $totalMatchedInThisTj = 0;
+        $safetyCap = 1024;
+        while ($safetyCap-- > 0) {
+            // Re-resolve fragment texts against current $entries each
+            // iteration — splicing changes the layout.
+            $fragmentTexts = [];
+            $concatenated = '';
+            $fragmentIndices = [];
+            foreach ($entries as $k => $entry) {
+                if ($entry['kind'] !== 'text') continue;
+                $resolved = $this->resolveOperandToUnicode($entry['bytes'], $entry['shape'], $fontInfo);
+                $fragmentTexts[$k] = $resolved;
+                $fragmentIndices[] = $k;
+                $concatenated .= $resolved;
+            }
+
+            $foundMatch = false;
+            foreach ($substitutions as $needle => $placeholder) {
+                if ($concatenated === '' || strpos($concatenated, $needle) === false) {
+                    continue;
+                }
+
+                // Locate match start/end at fragment-boundary granularity.
+                $matchPos = strpos($concatenated, $needle);
+                $matchEnd = $matchPos + strlen($needle);
+
+                $startFragIdx = -1;
+                $endFragIdx = -1;
+                $accum = 0;
+                $splitMismatch = false;
+                foreach ($fragmentIndices as $fragIdx) {
+                    $fragStart = $accum;
+                    $fragEnd = $accum + strlen($fragmentTexts[$fragIdx]);
+                    if ($fragStart === $matchPos) $startFragIdx = $fragIdx;
+                    if ($fragEnd === $matchEnd) $endFragIdx = $fragIdx;
+                    if ($fragStart < $matchPos && $fragEnd > $matchPos) {
+                        // Match start lands in fragment interior.
+                        $stats['cid_split_mismatch'][$oid][$needle] = $fragStart;
+                        $splitMismatch = true;
+                        break;
+                    }
+                    if ($fragStart < $matchEnd && $fragEnd > $matchEnd) {
+                        $stats['cid_split_mismatch'][$oid][$needle] = $fragEnd;
+                        $splitMismatch = true;
+                        break;
+                    }
+                    $accum = $fragEnd;
+                }
+                if ($splitMismatch) continue;
+                if ($startFragIdx < 0 || $endFragIdx < 0) continue;
+
+                // Encode the placeholder via the active font's forward map.
+                $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
+                if ($encodedPlaceholder === null) {
+                    $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
+                    $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
+                    continue;
+                }
+
+                // Splice: replace entries [startFragIdx..endFragIdx]
+                // (and any kerning entries between them) with a single
+                // marker entry tagged 'placeholder'. At render time
+                // each 'placeholder' entry becomes its own `(...) Tj`,
+                // and consecutive non-placeholder entries are grouped
+                // into `[...] TJ` arrays — preserving the D2 split
+                // shape while supporting multi-match.
+                //
+                // Placeholder always emitted as literal — the
+                // documented D2 contract; hex-shape inheritance from
+                // the first matched fragment would emit hex bytes
+                // from a freshly-encoded placeholder that the
+                // original fragment's font may not even accept.
+                $newEntries = [];
+                foreach ($entries as $k => $entry) {
+                    if ($k < $startFragIdx) {
+                        $newEntries[] = $entry;
+                    } elseif ($k === $startFragIdx) {
+                        $newEntries[] = [
+                            'kind'  => 'placeholder',
+                            'bytes' => $encodedPlaceholder,
+                            'shape' => 'literal',
+                        ];
+                    } elseif ($k > $endFragIdx) {
+                        $newEntries[] = $entry;
+                    }
+                    // Entries inside (startFragIdx, endFragIdx] are dropped.
+                }
+                $entries = $newEntries;
+
+                // Lazy-init the per-needle counter — earlier code
+                // `$stats['replacements_per_needle'][$needle]++` could
+                // emit a PHP 7.4 "Undefined index" notice if the first
+                // ever match for $needle landed inside a TJ array
+                // (the outer replace_text_in_document only pre-keys
+                // the array for substitutions supplied at call time,
+                // which it does — but the lazy init keeps the
+                // contract explicit and resilient to future changes
+                // in the entry point).
+                if (!isset($stats['replacements_per_needle'][$needle])) {
+                    $stats['replacements_per_needle'][$needle] = 0;
+                }
+                $stats['replacements_per_needle'][$needle]++;
+                $totalMatchedInThisTj++;
+                $foundMatch = true;
+                break;  // restart outer while-loop with re-resolved $entries
+            }
+
+            if (!$foundMatch) break;
+        }
+
+        if ($totalMatchedInThisTj === 0) {
+            return null;
+        }
+
+        // Re-render with the D2 split shape: each `placeholder` entry
+        // becomes its own `(placeholder) Tj`; consecutive non-
+        // placeholder entries are bundled into a `[...] TJ` array.
+        // Kerning at the boundary of a placeholder is trimmed (a TJ
+        // array shouldn't end OR start with a dangling kerning value).
+        $stats['tj_arrays_modified']++;
+
+        $groups = [];          // ordered list of either ['tj' => [...]] or ['placeholder' => entry]
+        $currentArr = [];
+        foreach ($entries as $entry) {
+            if ($entry['kind'] === 'placeholder') {
+                if (!empty($currentArr)) {
+                    // Trim trailing kerning before flushing.
+                    $lastIdx = count($currentArr) - 1;
+                    while ($lastIdx >= 0 && $currentArr[$lastIdx]['kind'] === 'kern') {
+                        array_pop($currentArr);
+                        $lastIdx--;
+                    }
+                    if (!empty($currentArr)) {
+                        $groups[] = ['tj' => $currentArr];
+                    }
+                    $currentArr = [];
+                }
+                $groups[] = ['placeholder' => $entry];
+            } else {
+                // Suppress leading kerning right after a placeholder.
+                if (empty($currentArr)
+                    && $entry['kind'] === 'kern'
+                    && !empty($groups)
+                    && isset($groups[count($groups) - 1]['placeholder'])) {
+                    continue;
+                }
+                $currentArr[] = $entry;
+            }
+        }
+        if (!empty($currentArr)) {
+            // Trim trailing kerning on the final group.
+            $lastIdx = count($currentArr) - 1;
+            while ($lastIdx >= 0 && $currentArr[$lastIdx]['kind'] === 'kern') {
+                array_pop($currentArr);
+                $lastIdx--;
+            }
+            if (!empty($currentArr)) {
+                $groups[] = ['tj' => $currentArr];
+            }
+        }
+
+        $parts = [];
+        foreach ($groups as $group) {
+            if (isset($group['placeholder'])) {
+                $parts[] = $this->renderTjFragment([
+                    'kind'  => 'text',
+                    'bytes' => $group['placeholder']['bytes'],
+                    'shape' => 'literal',
+                ]) . ' Tj';
+            } else {
+                $parts[] = $this->renderTjArray($group['tj']) . ' TJ';
+            }
+        }
+        $replacement = implode(' ', $parts);
+
+        $preChunk = substr($stream, $copyFrom, $openBracket - $copyFrom);
+        $opEnd = $tjPos + 2;
+        return [$preChunk, $replacement, $opEnd];
+    }
+
+    /**
+     * Parse a TJ array's inner content into a list of entries.
+     *
+     * Returns null on malformed input. Each entry is one of:
+     *   - ['kind' => 'text', 'bytes' => string, 'shape' => 'literal'|'hex']
+     *   - ['kind' => 'kern', 'value' => string (the original numeric token)]
+     *
+     * @param string $arrayContent Bytes between `[` and `]` of a TJ operator.
+     *
+     * @return array<int, array<string, mixed>>|null
+     */
+    private function parseTjArrayContent($arrayContent) {
+        $entries = [];
+        $i = 0;
+        $len = strlen($arrayContent);
+        // PDF whitespace per PDF 1.7 §7.2.3 Table 1: NUL, HT, LF, FF, CR, SP.
+        // Byte-level strpos check is ~50× faster than `preg_match('/\s/')`
+        // per byte on large TJ arrays.
+        $wsChars = "\x00\x09\x0A\x0C\x0D\x20";
+        while ($i < $len) {
+            $c = $arrayContent[$i];
+            if (strpos($wsChars, $c) !== false) { $i++; continue; }
+            // PDF 1.7 §7.2.4: `%`-to-EOL comments are whitespace-equivalent.
+            // Word doesn't usually emit them inside TJ arrays, but spec-
+            // conformant readers must skip them.
+            if ($c === '%') {
+                while ($i < $len && $arrayContent[$i] !== "\n" && $arrayContent[$i] !== "\r") {
+                    $i++;
+                }
+                continue;
+            }
+            if ($c === '(') {
+                // Literal string: scan to matching `)` with escape handling.
+                $depth = 1;
+                $start = $i + 1;
+                $j = $start;
+                while ($j < $len && $depth > 0) {
+                    $cj = $arrayContent[$j];
+                    if ($cj === '\\' && $j + 1 < $len) { $j += 2; continue; }
+                    if ($cj === '(') $depth++;
+                    elseif ($cj === ')') $depth--;
+                    if ($depth > 0) $j++;
+                }
+                if ($depth !== 0) return null;
+                $literal = substr($arrayContent, $start, $j - $start);
+                $entries[] = ['kind' => 'text', 'bytes' => $this->unescapePdfLiteral($literal), 'shape' => 'literal'];
+                $i = $j + 1;
+            } elseif ($c === '<') {
+                $end = strpos($arrayContent, '>', $i);
+                if ($end === false) return null;
+                $hex = substr($arrayContent, $i + 1, $end - $i - 1);
+                $hex = preg_replace('/\s+/', '', $hex);
+                // PDF 1.7 §7.3.4.3: odd-length hex strings are implicitly
+                // padded with a trailing `0`. Earlier code did
+                // `@hex2bin($hex) ?: ''` — `hex2bin` returns false on odd
+                // length (suppressed by `@`), the `?:` collapsed it to
+                // empty string, silently dropping a character.
+                if ((strlen($hex) & 1) === 1) {
+                    $hex .= '0';
+                }
+                $bytes = hex2bin($hex);
+                if ($bytes === false) {
+                    return null;
+                }
+                $entries[] = ['kind' => 'text', 'bytes' => $bytes, 'shape' => 'hex'];
+                $i = $end + 1;
+            } elseif ($c === '-' || $c === '+' || $c === '.' || ($c >= '0' && $c <= '9')) {
+                // Numeric kerning value. PDF 1.7 §7.3.3 explicitly
+                // forbids exponent notation in Numeric Objects, so the
+                // tokenizer rejects `e`/`E` to keep byte-offset
+                // alignment with conformant parsers (a producer that
+                // emits an `e` glyph token AFTER a CID `<65>` would
+                // otherwise get its `e` swallowed as part of a number).
+                $j = $i;
+                while ($j < $len) {
+                    $cj = $arrayContent[$j];
+                    if ($cj === '-' || $cj === '+' || $cj === '.' || ($cj >= '0' && $cj <= '9')) {
+                        $j++;
+                    } else {
+                        break;
+                    }
+                }
+                $entries[] = ['kind' => 'kern', 'value' => substr($arrayContent, $i, $j - $i)];
+                $i = $j;
+            } else {
+                // Unexpected character. Outer caller falls through and
+                // copies bytes verbatim from $pos to $opEnd unchanged
+                // (TJ is then emitted as-is in the output stream).
+                return null;
+            }
+        }
+        return $entries;
+    }
+
+    /**
+     * Render a list of TJ entries back to the array form: `[...]`
+     * content (no surrounding brackets).
+     *
+     * @param array<int, array<string, mixed>> $entries
+     *
+     * @return string
+     */
+    private function renderTjArray(array $entries) {
+        $parts = [];
+        foreach ($entries as $entry) {
+            if ($entry['kind'] === 'text') {
+                $parts[] = $this->renderTjFragment($entry);
+            } else {
+                $parts[] = $entry['value'];
+            }
+        }
+        return '[' . implode(' ', $parts) . ']';
+    }
+
+    /**
+     * Render a single text fragment in its original shape.
+     *
+     * @param array<string, mixed> $entry Entry with 'bytes' and 'shape'.
+     *
+     * @return string
+     */
+    private function renderTjFragment($entry) {
+        if ($entry['shape'] === 'hex') {
+            return '<' . strtoupper(bin2hex($entry['bytes'])) . '>';
+        }
+        return '(' . $this->escapePdfLiteral($entry['bytes']) . ')';
     }
 
     /**
