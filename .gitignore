@@ -1,4 +1,4 @@
 /composer.lock
 /vendor
-docs/.idea/
+/.idea/
 examples/poc-output.pdf

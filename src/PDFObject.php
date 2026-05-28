@@ -523,20 +523,36 @@ class PDFObject implements ArrayAccess {
      *
      * Base-85 encoding: 5 ASCII chars in `!..u` (codepoints 33..117)
      * decode to 4 binary bytes. The single char `z` is a shortcut for
-     * 4 zero bytes. EOD marker is `~>`. Whitespace anywhere is ignored.
-     * Trailing partial group of `k` chars (2 ≤ k ≤ 4) decodes to `k-1`
-     * binary bytes, padded with `u` (84) to a full 5-char group.
+     * 4 zero bytes (only valid at a group boundary). EOD marker is `~>`.
+     * Whitespace anywhere is ignored. Trailing partial group of `k`
+     * chars (2 ≤ k ≤ 4) decodes to `k-1` binary bytes, padded with `u`
+     * (84) to a full 5-char group. A trailing 1-char partial group is
+     * spec-illegal (§7.4.3 partial-group rule is `2 ≤ k ≤ 4`).
      *
      * Adobe-tolerance: optional leading `<~` marker is stripped if
      * present (btoa-style start marker; PDF 1.7 doesn't mention it but
      * some readers tolerate it).
      *
-     * Illegal characters → p_error + return raw input.
+     * 32-bit overflow guard: the spec-imposed maximum decoded value
+     * for a 5-char group is `s8W-!` = 0xFFFFFFFF = 2^32 - 1. Any group
+     * that arithmetically computes higher (e.g. `tttt` padded with `u`
+     * via the partial-group rule yields 4,384,231,064) is spec-illegal
+     * and rejected. Note that `uuuuu` is NOT a valid encoding of
+     * 2^32 - 1 — it computes to 4,437,053,124, which is what triggers
+     * the guard.
+     *
+     * Failure paths (illegal char, 1-char partial group, overflow,
+     * regex compile failure) → p_error + return `false` per the chain
+     * dispatcher's `=== false` short-circuit contract; downstream
+     * filters MUST NOT see partial output.
      *
      * @param string $_stream Encoded stream bytes.
      * @param mixed  $params  Unused (ASCII85Decode takes no parameters per Table 5).
      *
-     * @return string|false Decoded binary bytes; original stream on illegal-char failure.
+     * @return string|false Decoded binary bytes on success; `false` on
+     *                      any spec-violation failure (illegal char,
+     *                      1-char partial group, overflow, or PCRE
+     *                      compile-time / limit failure).
      */
     protected static function ASCII85Decode($_stream, $params) {
         // Strip optional leading `<~` (Adobe-tolerant per OQ1).
@@ -549,14 +565,24 @@ class PDFObject implements ArrayAccess {
         $eodPos = strpos($_stream, '~>');
         $dataRegion = $eodPos === false ? $_stream : substr($_stream, 0, $eodPos);
 
-        // Strip whitespace.
+        // Strip whitespace. preg_replace returns null on PCRE compile
+        // failure or limit hit — defensively treat that as a hard
+        // decode failure rather than letting null propagate to strlen()
+        // (deprecation on PHP 8.1+, TypeError on PHP 9.0).
         $compact = preg_replace('/[\\x00\\x09\\x0a\\x0c\\x0d\\x20]/', '', $dataRegion);
+        if ($compact === null) {
+            p_error('ASCII85Decode: whitespace-strip regex failed (PCRE limit or compile error)');
+            return false;
+        }
 
         $out = '';
         $len = strlen($compact);
         $i = 0;
         while ($i < $len) {
-            // `z` shortcut: 4 zero bytes.
+            // `z` shortcut: 4 zero bytes. Only valid at a group boundary,
+            // which holds by construction here — `$i` advances either by
+            // 1 (z) or by `$groupLen` (read-group), so we are always at
+            // a boundary when we enter the loop body.
             if ($compact[$i] === 'z') {
                 $out .= "\x00\x00\x00\x00";
                 $i++;
@@ -565,6 +591,14 @@ class PDFObject implements ArrayAccess {
 
             // Read up to 5 chars for the next group.
             $groupLen = min(5, $len - $i);
+
+            // A 1-char trailing partial group is spec-illegal
+            // (§7.4.3 partial-group rule is `2 ≤ k ≤ 4`).
+            if ($groupLen === 1) {
+                p_error('ASCII85Decode: trailing 1-char partial group is spec-illegal (§7.4.3 requires 2 ≤ k ≤ 4)');
+                return false;
+            }
+
             $group = substr($compact, $i, $groupLen);
             $i += $groupLen;
 
@@ -573,7 +607,7 @@ class PDFObject implements ArrayAccess {
                 $c = ord($group[$g]);
                 if ($c < 33 || $c > 117) {
                     p_error('ASCII85Decode: illegal character (codepoint '.$c.') outside !..u alphabet');
-                    return $_stream;
+                    return false;
                 }
             }
 
@@ -587,11 +621,12 @@ class PDFObject implements ArrayAccess {
                 $n = $n * 85 + (ord($padded[$g]) - 33);
             }
 
-            // Overflow check (REQ "uuuuu" = exactly 2^32 - 1 is valid;
-            // anything larger is spec-illegal).
-            if ($n < 0 || $n > 4294967295) {
+            // Overflow check: max valid 5-char group is `s8W-!`
+            // (= 2^32 - 1). `uuuuu` arithmetically yields 4,437,053,124
+            // which is 142,085,829 above the cap.
+            if ($n > 4294967295) {
                 p_error('ASCII85Decode: group overflows 32-bit unsigned (value '.$n.')');
-                return $_stream;
+                return false;
             }
 
             // Pack as big-endian 4 bytes.
@@ -645,14 +680,12 @@ class PDFObject implements ArrayAccess {
             }
 
             // Compute the 32-bit unsigned big-endian integer.
+            // Requires 64-bit PHP ints — the upstream sapp composer
+            // constraint (^7.4 || ^8.0) effectively guarantees this on
+            // any supported platform. Defensive 32-bit masking has been
+            // removed: `0xFFFFFFFF` is parsed as float on 32-bit PHP and
+            // `& 0xFFFFFFFF` then breaks the result.
             $n = ($b0 << 24) | ($b1 << 16) | ($b2 << 8) | $b3;
-            // PHP int may be signed-interpreted on 32-bit; coerce.
-            $n = $n & 0xFFFFFFFF;
-            if ($n < 0) {
-                // 32-bit platform overflow path; promote to a positive
-                // representation by adding 2^32.
-                $n += 4294967296;
-            }
 
             // Convert to base-85, MSB first.
             $c4 = $n % 85; $n = intdiv($n, 85);
@@ -698,12 +731,23 @@ class PDFObject implements ArrayAccess {
      *
      * Bytes after EOD are ignored. Truncated literal or repeat blocks
      * (input runs out before delivering all required bytes) → p_error +
-     * return raw input. Missing EOD also treated as truncation.
+     * return `false` (per the chain dispatcher's `=== false` short-
+     * circuit contract; downstream filters MUST NOT see partial output).
+     * Missing EOD also treated as truncation.
+     *
+     * Trust assumption: input is treated as well-formed. Worst-case
+     * decode amplification is 64× (2-byte input → 128-byte output via
+     * a repeat block). On untrusted input a 16 MB malicious stream of
+     * repeat blocks decompresses to ~1 GB. Callers concerned about DoS
+     * MUST validate input source before passing it here; an explicit
+     * output-size cap can be added in a follow-up change.
      *
      * @param string $_stream Encoded stream bytes.
      * @param mixed  $params  Unused (RunLengthDecode takes no parameters per Table 5).
      *
-     * @return string|false Decoded binary bytes; original stream on truncation failure.
+     * @return string|false Decoded binary bytes on success; `false` on
+     *                      truncation / missing-EOD failure so the
+     *                      filter chain aborts cleanly.
      */
     protected static function RunLengthDecode($_stream, $params) {
         $out = '';
@@ -725,7 +769,7 @@ class PDFObject implements ArrayAccess {
                 $copy = $L + 1;
                 if ($i + $copy > $len) {
                     p_error('RunLengthDecode: truncated literal block (need '.$copy.' bytes, '.($len - $i).' available)');
-                    return $_stream;
+                    return false;
                 }
                 $out .= substr($_stream, $i, $copy);
                 $i += $copy;
@@ -733,7 +777,7 @@ class PDFObject implements ArrayAccess {
                 // Repeat block: copy next byte (257 - L) times.
                 if ($i >= $len) {
                     p_error('RunLengthDecode: truncated repeat block (no byte to repeat)');
-                    return $_stream;
+                    return false;
                 }
                 $count = 257 - $L;
                 $out .= str_repeat($_stream[$i], $count);
@@ -743,7 +787,7 @@ class PDFObject implements ArrayAccess {
 
         if ($hadEod === false) {
             p_error('RunLengthDecode: input ended without EOD marker (0x80)');
-            return $_stream;
+            return false;
         }
 
         return $out;
@@ -813,12 +857,18 @@ class PDFObject implements ArrayAccess {
      * Accepts the alphabet `0..9 A..F a..f` plus whitespace plus the
      * EOD marker `>`. Whitespace is stripped before parsing. Odd-length
      * input is padded with a `0` nibble per §7.4.2 ¶3. Bytes after `>`
-     * are ignored. Illegal characters → `p_error()` + return raw input.
+     * are ignored. Illegal characters → `p_error()` + return `false`
+     * (matching the chain dispatcher's `=== false` fail-safe and
+     * upstream `p_error`'s default return semantics; the chain arm
+     * MUST short-circuit on failure so downstream filters do not see
+     * corrupted bytes).
      *
      * @param string $_stream Encoded stream bytes.
      * @param mixed  $params  Unused (ASCIIHexDecode takes no parameters per Table 5).
      *
-     * @return string|false Decoded binary bytes; original stream on illegal-character failure.
+     * @return string|false Decoded binary bytes on success; `false` on
+     *                      illegal-character or hex2bin failure so the
+     *                      filter chain aborts cleanly.
      */
     protected static function ASCIIHexDecode($_stream, $params) {
         // Find the EOD marker; everything after `>` is ignored. EOD is
@@ -833,7 +883,7 @@ class PDFObject implements ArrayAccess {
         // Validate the alphabet.
         if (preg_match('/[^0-9A-Fa-f]/', $compact) === 1) {
             p_error('ASCIIHexDecode: illegal character in encoded stream');
-            return $_stream;
+            return false;
         }
 
         // Odd-length: pad the trailing nibble with `0` per §7.4.2 ¶3.
@@ -841,12 +891,15 @@ class PDFObject implements ArrayAccess {
             $compact .= '0';
         }
 
-        $bytes = @hex2bin($compact);
+        // The alphabet check above guarantees `hex2bin` can't legitimately
+        // fail here — drop the historical `@` suppression so unexpected
+        // failures surface in PHP's error reporting.
+        $bytes = hex2bin($compact);
         if ($bytes === false) {
-            // Defensive — every char passed the alphabet check, but pair
-            // up an unexpected ASCII case via the safe fallback.
+            // Defensive — paired-validation passed but hex2bin still
+            // disagreed. Fail-safe per the chain dispatcher contract.
             p_error('ASCIIHexDecode: hex2bin failed despite alphabet validation');
-            return $_stream;
+            return false;
         }
         return $bytes;
     }
@@ -872,6 +925,12 @@ class PDFObject implements ArrayAccess {
         $wrapped = chunk_split($hex, 80, "\n");
         // chunk_split appends a trailing separator; trim it before the EOD.
         $wrapped = rtrim($wrapped, "\n");
+        // If the final hex chunk lands exactly on the 80-col boundary,
+        // appending `>` would push that line to 81 chars. Insert a
+        // newline before the EOD so no line exceeds 80.
+        if (strlen($hex) % 80 === 0) {
+            return $wrapped . "\n>";
+        }
         return $wrapped . '>';
     }
 
@@ -965,8 +1024,14 @@ class PDFObject implements ArrayAccess {
      */
     protected static function build_flate_params($parmsForThisFilter) {
         $parms = ($parmsForThisFilter === null) ? [] : $parmsForThisFilter;
+        // PDF 1.7 §7.4.4.3 Table 8 defaults — `Columns=1`, NOT 0. The
+        // wrong default is hidden when Predictor=1 (the unfilter loop
+        // short-circuits before consulting Columns), but the moment a
+        // PNG-predicted stream lands without an explicit /Columns
+        // entry, `Columns=0` would drive the row-stride loop into an
+        // empty/infinite buffer.
         return [
-            "Columns"          => $parms['Columns']          ?? new PDFValueSimple(0),
+            "Columns"          => $parms['Columns']          ?? new PDFValueSimple(1),
             "Predictor"        => $parms['Predictor']        ?? new PDFValueSimple(1),
             "BitsPerComponent" => $parms['BitsPerComponent'] ?? new PDFValueSimple(8),
             "Colors"           => $parms['Colors']           ?? new PDFValueSimple(1),
@@ -1113,11 +1178,14 @@ class PDFObject implements ArrayAccess {
 
         $decoded = self::apply_filter_chain_decode($this->_stream, $filters, $params);
         if ($decoded === false) {
-            // Chain failed (unknown filter or codec error). Mirror the
-            // pre-refactor behaviour: the failing arm already emitted
-            // `p_error`; we return the raw stream so callers can detect
-            // the mismatch without crashing.
-            return $this->_stream;
+            // Chain failed (unknown filter or codec error). The
+            // pre-refactor behaviour was `return p_error(...)`, and
+            // `p_error` defaults its `$retval` to `false` — so legacy
+            // callers using the `if ($decoded === false) continue;`
+            // idiom (e.g. `PDFDoc::replace_text_in_document`) get the
+            // same skip semantics they did before the dispatcher
+            // refactor. The failing arm already emitted `p_error`.
+            return false;
         }
 
         return $decoded;

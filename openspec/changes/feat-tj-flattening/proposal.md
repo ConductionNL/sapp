@@ -1,6 +1,6 @@
 ## Why
 
-PDF text-showing operator `TJ` (PDF 1.7 §9.4.3) takes an ARRAY operand: alternating string fragments and numeric kerning adjustments, e.g. `[(Hello) -10 (World)] TJ`. Word and most modern PDF producers emit `TJ` (with kerning) much more often than the simpler `Tj` (single string). After PR `#06` (ToUnicode CMap) lands, our matcher can walk Tj operators correctly — but matches that span fragment boundaries inside a `TJ` array still fail because the matcher only sees individual fragments.
+PDF text-showing operator `TJ` (PDF 1.7 §9.4.3) takes an ARRAY operand: alternating string fragments and numeric kerning adjustments, e.g. `[(Hello) -10 (World)] TJ`. Word and most modern PDF producers emit `TJ` (with kerning) much more often than the simpler `Tj` (single string). After upstream-PR #06 (ToUnicode CMap) lands, our matcher can walk Tj operators correctly — but matches that span fragment boundaries inside a `TJ` array still fail because the matcher only sees individual fragments.
 
 The Woo use case has many of these. A typical line of body text in a Word document is emitted as one `TJ` operator with dozens of kerning splits — needles like "Jan Jansen" almost always cross at least one fragment boundary.
 
@@ -15,7 +15,7 @@ The Woo use case has many of these. A typical line of body text in a Word docume
 
 ### New Capabilities
 
-- `tj-array-flattening`: TJ kerning-array text-space matching with selective fragment elision.
+- `tj-flattening`: TJ kerning-array text-space matching with selective fragment elision.
 
 ### Modified Capabilities
 
