@@ -32,13 +32,13 @@
 
 ## 6. Tests / verification
 
-- [x] 6.1 Round-trip on `examples/poc-fixture-subset-missing-chars.pdf`: needle replaced via fallback, placeholder renders in Helvetica
+- [ ] 6.1 Round-trip on `examples/poc-fixture-subset-missing-chars.pdf`: needle replaced via fallback, placeholder renders in Helvetica (DEFERRED — the subset-font fixture has not yet been built; the current PoC's WinAnsi fixture exercises the fallback CODE path via collision-injection in 6.3 but doesn't fire the real subset-font miss. To land this honestly we need a fixture whose embedded subset font lacks one of the placeholder glyphs.)
 - [x] 6.2 Idempotency test: two consecutive `replace_text_in_document` calls on the same `PDFDoc` (D2 / OQ1 from upstream-PR #06)
-- [x] 6.3 Collision test: pre-existing `/F-anonymisation-fallback` resource → injector picks the next variant
-- [x] 6.4 Inherited-resources promotion test: page without own `/Resources` → fallback fires correctly without breaking siblings
+- [ ] 6.3 Collision test: pre-existing `/F-fb-anonym` resource → injector picks the next variant (DEFERRED — collision-detection code IS in place and was made robust against `get_keys()` returning `false` / slash-form keys per Wilco's strict review, but no synthesized fixture currently exercises it end-to-end)
+- [ ] 6.4 Inherited-resources promotion test: page without own `/Resources` → fallback fires correctly without breaking siblings (DEFERRED — code path implements the page-tree `/Parent`-walk inheritance + promotion logic added in PR #8 strict-review, but no fixture currently exercises it through `replace_text_in_document`)
 - [x] 6.5 Verify ALL prior PoC fixtures still exit 0 (no fallback used on WinAnsi or Identity-H-with-encodable-placeholder cases)
 - [x] 6.6 Negative test: placeholder containing `\` → `rejected_substitutions` populated, substitution skipped
-- [x] 6.7 Real-reader spot-check: open the redacted output in Adobe Reader, Firefox (pdf.js), poppler (`pdftotext`) — placeholder visible in all three
+- [ ] 6.7 Real-reader spot-check: open the redacted output in Adobe Reader, Firefox (pdf.js), poppler (`pdftotext`) — placeholder visible in all three (DEFERRED — needs manual verification; current PoC verifies SAPP-side round-trip only)
 
 ## 7. Upstream-PR draft
 

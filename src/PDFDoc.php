@@ -85,6 +85,34 @@ class PDFDoc extends Buffer {
     //      - size: the size of the page
     protected $_pages_info = [];
 
+    /**
+     * Per-page record of whether the Helvetica fallback font resource
+     * was already injected into the page's /Resources/Font, used by
+     * replace_text_in_document() when the active subset font can't
+     * encode the placeholder. Keyed by page OID; value is the
+     * injected resource name with leading slash (e.g. '/F-fb-anonym').
+     *
+     * Lifetime invariant: persists for the lifetime of this PDFDoc
+     * instance. Two consecutive replace_text_in_document() calls on
+     * the same instance therefore reuse the same Helvetica font
+     * object and resource name (D6 idempotency contract). If the
+     * caller manually reloads page objects after the first call, the
+     * cache will be out of sync with the new objects — callers SHOULD
+     * NOT mix manual page-object mutation with this cache.
+     *
+     * @var array<int, string>
+     */
+    protected $_fallback_font_injected = [];
+
+    /**
+     * Cached OID of the Helvetica fallback font object once created
+     * lazily inside injectFallbackFontResource(). Shared across all
+     * pages that need the fallback in this PDFDoc instance.
+     *
+     * @var int|null
+     */
+    protected $_fallback_font_oid = null;
+
     // Gets a new oid for a new object
     protected function get_new_oid() {
         $this->_max_oid++;
@@ -801,15 +829,51 @@ class PDFDoc extends Buffer {
      *
      * @param array<string, string> $substitutions Needle (UTF-8) → placeholder (UTF-8).
      *
-     * @return array{streams_scanned: int, content_streams_scanned: int, streams_modified: int, replacements_per_needle: array<string, int>, unmatched_needles: list<string>, font_encoding_misses: array<int, array<string, string>>, cid_split_mismatch: array<int, array<string, int>>}
-     *               Diagnostic surface:
-     *               - `streams_scanned` (int): total `/FlateDecode` streams visited (regardless of BT/ET)
-     *               - `content_streams_scanned` (int): subset of streams_scanned that contained a `BT` token
-     *               - `streams_modified` (int): how many had at least one match
-     *               - `replacements_per_needle` (array<string, int>): per-key counts
-     *               - `unmatched_needles` (string[]): keys with zero matches across the document
-     *               - `font_encoding_misses` (array): per-(oid, font) reports of placeholder chars the active font cannot encode
-     *               - `cid_split_mismatch` (array): per-(oid, font) reports of needles whose CID split mismatched the needle's UTF-8 layout
+     * @phpstan-type ReplaceTextStats array{
+     *   streams_scanned: int,
+     *   content_streams_scanned: int,
+     *   streams_modified: int,
+     *   replacements_per_needle: array<string, int>,
+     *   unmatched_needles: list<string>,
+     *   font_encoding_misses: array<int, array<string, string>>,
+     *   cid_split_mismatch: array<int, array<string, int>>,
+     *   encoding_dict_unhandled: array<int, array<string, string>>,
+     *   contents_array_pages: array<int, true>,
+     *   tj_arrays_modified: int,
+     *   subset_font_fallbacks_used: int,
+     *   rejected_substitutions: array<string, string>,
+     * }
+     *
+     * @return ReplaceTextStats Diagnostic surface (all 12 keys
+     *         present on every return; counters init to 0, arrays
+     *         init to []):
+     *         - `streams_scanned` (int): total `/FlateDecode` streams visited
+     *           (regardless of BT/ET).
+     *         - `content_streams_scanned` (int): subset of streams_scanned that
+     *           contained a `BT` token.
+     *         - `streams_modified` (int): how many streams had at least one match.
+     *         - `replacements_per_needle` (array<string, int>): per-key counts.
+     *         - `unmatched_needles` (string[]): keys with zero matches across
+     *           the document.
+     *         - `font_encoding_misses` (array): per-(oid, font) reports of
+     *           placeholder chars the active font cannot encode.
+     *         - `cid_split_mismatch` (array): per-(oid, font) reports of needles
+     *           whose CID split mismatched the needle's UTF-8 layout.
+     *         - `encoding_dict_unhandled` (array): per-(oid, font) reports of
+     *           fonts whose /Encoding is an inline dict with /Differences —
+     *           best-effort /BaseEncoding fallback applied but glyph overrides
+     *           are NOT honoured in this version.
+     *         - `contents_array_pages` (array<int, true>): set of content-stream
+     *           OIDs that are part of a /Contents array (Tf state may not
+     *           carry across array entries — PDF 1.7 §7.8.2).
+     *         - `tj_arrays_modified` (int): how many TJ operators had at least
+     *           one match-driven splice.
+     *         - `subset_font_fallbacks_used` (int): how many times the Helvetica
+     *           fallback fired because the active subset font could not encode
+     *           the placeholder.
+     *         - `rejected_substitutions` (array<string, string>): substitutions
+     *           that failed input validation (empty needle, control chars in
+     *           placeholder, or `()` / `\` in placeholder) with a reason string.
      */
     public function replace_text_in_document(array $substitutions): array {
         // Public-API parameter validation. Reject entries whose needle
@@ -967,21 +1031,6 @@ class PDFDoc extends Buffer {
     }
 
     /**
-     * Per-page record of whether the Helvetica fallback font resource
-     * was already injected into the page's /Resources/Font.
-     *
-     * @var array<int, string> pageOid → injected fallback resource name (e.g. '/F-fb-anonym')
-     */
-    private $fallbackFontInjected = [];
-
-    /**
-     * Cached OID of the Helvetica fallback font object once created.
-     *
-     * @var int|null
-     */
-    private $fallbackFontOid = null;
-
-    /**
      * Lazily create the standard `/Helvetica` Type1 font object and
      * register it on the named page's /Resources/Font as a fallback.
      *
@@ -997,8 +1046,8 @@ class PDFDoc extends Buffer {
      *                     (e.g. page not found).
      */
     private function injectFallbackFontResource($pageOid) {
-        if (isset($this->fallbackFontInjected[$pageOid])) {
-            return $this->fallbackFontInjected[$pageOid];
+        if (isset($this->_fallback_font_injected[$pageOid])) {
+            return $this->_fallback_font_injected[$pageOid];
         }
 
         $pageObj = $this->get_object($pageOid);
@@ -1006,14 +1055,14 @@ class PDFDoc extends Buffer {
         $pageValue = $pageObj->get_value();
 
         // Create the Helvetica font object once per document.
-        if ($this->fallbackFontOid === null) {
+        if ($this->_fallback_font_oid === null) {
             $fontObj = $this->create_object([
                 'Type'     => '/Font',
                 'Subtype'  => '/Type1',
                 'BaseFont' => '/Helvetica',
                 'Encoding' => '/WinAnsiEncoding',
             ]);
-            $this->fallbackFontOid = $fontObj->get_oid();
+            $this->_fallback_font_oid = $fontObj->get_oid();
         }
 
         // Resolve the page's Resources dict. Promote inherited resources
@@ -1024,11 +1073,16 @@ class PDFDoc extends Buffer {
             $resources = $pageValue['Resources'];
         } elseif (is_a($resources, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
             // Resources is a reference — resolve, deep-copy, attach to page.
+            // If the referenced object can't be resolved, bail rather
+            // than emit a stream that references an injected resource
+            // that was never actually added (silent broken PDF). Same
+            // for the Font sub-dict resolution below.
             $resObj = $this->get_indirect_object($resources);
-            if (is_object($resObj) && method_exists($resObj, 'get_value')) {
-                $pageValue['Resources'] = clone $resObj->get_value();
-                $resources = $pageValue['Resources'];
+            if (!is_object($resObj) || !method_exists($resObj, 'get_value')) {
+                return null;
             }
+            $pageValue['Resources'] = clone $resObj->get_value();
+            $resources = $pageValue['Resources'];
         }
 
         // Resolve the Font sub-dict.
@@ -1038,28 +1092,45 @@ class PDFDoc extends Buffer {
             $fontDict = $resources['Font'];
         } elseif (is_a($fontDict, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
             $fontDictObj = $this->get_indirect_object($fontDict);
-            if (is_object($fontDictObj) && method_exists($fontDictObj, 'get_value')) {
-                $resources['Font'] = clone $fontDictObj->get_value();
-                $fontDict = $resources['Font'];
+            if (!is_object($fontDictObj) || !method_exists($fontDictObj, 'get_value')) {
+                return null;
             }
+            $resources['Font'] = clone $fontDictObj->get_value();
+            $fontDict = $resources['Font'];
         }
 
         // Pick a non-colliding resource name. Default: F-fb-anonym.
+        // PDFValue base-class `get_keys()` can return `false` (not an
+        // array) for some sub-classes; normalize to [] so in_array
+        // doesn't TypeError on PHP 8.x. Keys may be stored with OR
+        // without a leading slash depending on parser state — strip
+        // any leading `/` so the strict-equality collision check sees
+        // them in canonical form.
         $base = 'F-fb-anonym';
         $name = $base;
         $i = 2;
-        $existingKeys = method_exists($fontDict, 'get_keys') ? $fontDict->get_keys() : [];
+        $rawKeys = method_exists($fontDict, 'get_keys') ? $fontDict->get_keys() : [];
+        if (!is_array($rawKeys)) {
+            $rawKeys = [];
+        }
+        $existingKeys = [];
+        foreach ($rawKeys as $k) {
+            $k = (string) $k;
+            $existingKeys[] = ($k !== '' && $k[0] === '/') ? substr($k, 1) : $k;
+        }
         while (in_array($name, $existingKeys, true)) {
             $name = $base . '-' . ($i++);
         }
 
-        $fontDict[$name] = new \ddn\sapp\pdfvalue\PDFValueReference($this->fallbackFontOid);
+        $fontDict[$name] = new \ddn\sapp\pdfvalue\PDFValueReference($this->_fallback_font_oid);
 
-        // Re-register the page object so the modified Resources land
-        // in the rebuild path (same write-back fix as the PoC).
-        $this->_pdf_objects[$pageOid] = $pageObj;
+        // Re-register the page object via add_object so the modified
+        // Resources land in the rebuild path (same generation-
+        // precedence + _max_oid bookkeeping as replace_text_in_document
+        // uses for content-stream writes).
+        $this->add_object($pageObj);
 
-        $this->fallbackFontInjected[$pageOid] = '/' . $name;
+        $this->_fallback_font_injected[$pageOid] = '/' . $name;
         return '/' . $name;
     }
 
