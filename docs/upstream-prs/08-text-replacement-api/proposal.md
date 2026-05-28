@@ -61,3 +61,7 @@ Every primitive in the composition is a separately-merged PR in the series. The 
   - Bookmark / outline entries — same.
   - Per-character font-size matching — the placeholder uses the dominant font size at the match position.
   - Encrypted PDFs — throws `TextReplacementException` with a clear message.
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-text-replacement-api/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/text-replacement/spec.md`). Key as-shipped facts: public method is `replace_text_in_document` (snake_case per upstream convention); Helvetica subset-font fallback q/Q-wraps placeholders the active font cannot encode (resource name `/F-fb-anonym`, collision-handled); 12-key diagnostic surface frozen and locked via `@phpstan-type ReplaceTextStats`; input validation rejects empty needles + placeholders containing control chars or `()\`.

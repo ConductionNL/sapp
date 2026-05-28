@@ -151,3 +151,7 @@ We don't try to make the SAPP-side API responsible for all-layer coverage; the c
 | Performance — large PDFs trigger O(n × m) blow-up across substitutions and operators | Low | Substitution-count is bounded (operator-supplied list, usually <100 entries); per-operator search is bounded by operator size; overall O(operators × substitutions) is acceptable |
 | Helvetica fallback renders wrong on a weird PDF reader | Low | Helvetica is a PDF base font; test against Adobe Acrobat, Firefox, Chrome, evince |
 | Substitution map keys that produce invalid placeholder bytes (control chars) crash the encoder | Low | Validate input substitutions: reject map values containing control characters or characters outside the Helvetica/WinAnsi range |
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-text-replacement-api/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/text-replacement/spec.md`). Key as-shipped facts: public method is `replace_text_in_document` (snake_case per upstream convention); Helvetica subset-font fallback q/Q-wraps placeholders the active font cannot encode (resource name `/F-fb-anonym`, collision-handled); 12-key diagnostic surface frozen and locked via `@phpstan-type ReplaceTextStats`; input validation rejects empty needles + placeholders containing control chars or `()\`.
