@@ -234,6 +234,15 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
     $plaintext = "BT (Chained RunLength outer + Flate inner) Tj ET";
     $obj->set_stream($plaintext, false);
 
+    // Structural assertion: the encoded stream's last byte MUST be the
+    // outer-layer EOD marker `\x80` (RunLength). Mirrors the single-
+    // filter case above and guards against a regression where the
+    // dispatcher silently bypasses the outer encoder.
+    $encoded = $obj->get_stream(true);
+    if (substr($encoded, -1) !== "\x80") {
+        $failures[] = "REQ-5 (chain RunLength+Flate encoded): outer EOD missing (last byte not 0x80)";
+    }
+
     $decoded = $obj->get_stream(false);
     if ($decoded !== $plaintext) {
         $failures[] = "REQ-5 (chain RunLength+Flate round-trip): expected plaintext, got " . bin2hex((string) $decoded);
