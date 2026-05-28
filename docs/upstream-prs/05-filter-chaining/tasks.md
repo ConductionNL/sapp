@@ -41,3 +41,12 @@
 - [ ] 6.2 No regression in any single-name filter case.
 - [ ] 6.3 No new dependencies.
 - [ ] 6.4 REQ-02 through REQ-07 each have a passing verification step.
+
+
+---
+
+---
+
+## Implementation note
+
+See `openspec/changes/feat-filter-chain-dispatch/design.md` (the canonical artefact) for the shipped-implementation note, decisions D1-D6, and the method-name listing. This file intentionally keeps the original proposal/design/tasks content for upstream submission to dealfonso/sapp; the implementation specifics are tracked in the OpenSpec change to avoid duplicate-source drift across four files.

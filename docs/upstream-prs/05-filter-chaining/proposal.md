@@ -31,3 +31,12 @@ This is the **dispatch refactor** that lets the four individual decoder PRs (01�
   - `/F`, `/FFilter`, `/FDecodeParms` (filter pipelines on external file streams — separate concern).
   - Encrypted-stream handling (`/Filter /Crypt` — separate concern).
   - Image-only filters (`/DCTDecode`, `/CCITTFaxDecode`, `/JBIG2Decode`, `/JPXDecode` — not relevant to text-replacement).
+
+
+---
+
+---
+
+## Implementation note
+
+See `openspec/changes/feat-filter-chain-dispatch/design.md` (the canonical artefact) for the shipped-implementation note, decisions D1-D6, and the method-name listing. This file intentionally keeps the original proposal/design/tasks content for upstream submission to dealfonso/sapp; the implementation specifics are tracked in the OpenSpec change to avoid duplicate-source drift across four files.

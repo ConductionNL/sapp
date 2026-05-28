@@ -210,30 +210,220 @@ class PDFObject implements ArrayAccess {
     }
 
     /**
+     * Normalise the `/Filter` entry to a plain array of filter-name strings.
+     *
+     * PDF 1.7 §7.4.1 ¶2: /Filter may be either a name (e.g. /FlateDecode)
+     * or an array of names. We always operate internally on an array for
+     * uniform chain dispatch; callers preserve the original shape on
+     * write-back by checking `is_a($filterValue, 'PDFValueList')`.
+     *
+     * Empty arrays, null, and missing values all coerce to []: "no filtering".
+     *
+     * @param mixed $filterValue Raw value from `$this->_value['Filter']`, or null/missing.
+     *
+     * @return string[] Filter names in PDF chain order (outermost first per §7.4.1 ¶3).
+     */
+    protected static function normalise_filter_chain($filterValue) {
+        if ($filterValue === null) return [];
+        if (is_a($filterValue, 'ddn\\sapp\\pdfvalue\\PDFValueList')) {
+            $names = [];
+            foreach ($filterValue->val() as $entry) {
+                $name = trim((string) $entry);
+                if ($name !== '') $names[] = $name;
+            }
+            return $names;
+        }
+        $str = trim((string) $filterValue);
+        if ($str === '' || $str === '[]') return [];
+        return [$str];
+    }
+
+    /**
+     * Normalise the `/DecodeParms` entry to a fixed-length array indexed by
+     * chain position, parallel to the filter chain returned by
+     * `normalise_filter_chain`.
+     *
+     * PDF 1.7 §7.4.1 Table 5: /DecodeParms is "either a dictionary or an
+     * array of dictionaries"; the array form is parallel to /Filter and
+     * may contain the literal PDF `null` value at positions whose filter
+     * takes no parameters.
+     *
+     * Shapes accepted:
+     *   - null / missing       → array of `null`s of length $chainLength
+     *   - single PDFValueObject → assigned to position 0; rest are `null`
+     *   - PDFValueList of dicts → positional; entries whose string-rep is
+     *                              "null" or empty become PHP `null`
+     *   - shorter list than chain → trailing positions are `null` (OQ2 fix)
+     *
+     * @param mixed $parmsValue    Raw value from `$this->_value['DecodeParms']`, or null.
+     * @param int   $chainLength   Number of filters in the chain (target length).
+     *
+     * @return array<int, mixed> Per-filter parameters; index `i` is the dict
+     *                            (or `null`) for filter `i` of the chain.
+     */
+    protected static function normalise_decode_parms_chain($parmsValue, $chainLength) {
+        $result = array_fill(0, max($chainLength, 0), null);
+        if ($parmsValue === null || $chainLength <= 0) return $result;
+
+        if (is_a($parmsValue, 'ddn\\sapp\\pdfvalue\\PDFValueList')) {
+            $entries = $parmsValue->val();
+            $count = min(count($entries), $chainLength);
+            for ($i = 0; $i < $count; $i++) {
+                $entry = $entries[$i];
+                $strRep = trim((string) $entry);
+                if ($strRep === 'null' || $strRep === '') {
+                    $result[$i] = null;
+                } else {
+                    $result[$i] = $entry;
+                }
+            }
+            return $result;
+        }
+
+        // Single dictionary form — applies to filter 0 only (single-filter
+        // chain, the string-form-equivalent case).
+        $result[0] = $parmsValue;
+        return $result;
+    }
+
+    /**
+     * Build the FlateDecode parameter dictionary expected by the existing
+     * `FlateDecode` static helper. The helper requires `Columns`,
+     * `Predictor`, `BitsPerComponent`, and `Colors` to all be present
+     * PDFValue objects with `->get_int()` available; this method papers
+     * over the optional /DecodeParms entries with PDF 1.7 default values.
+     *
+     * @param mixed $parmsForThisFilter Per-filter parms (a PDFValueObject or null).
+     *
+     * @return array<string, mixed> Always-populated 4-key params array.
+     */
+    protected static function build_flate_params($parmsForThisFilter) {
+        $parms = ($parmsForThisFilter === null) ? [] : $parmsForThisFilter;
+        // PDF 1.7 §7.4.4.3 Table 8 defaults — `Columns=1`, NOT 0. The
+        // wrong default is hidden when Predictor=1 (the unfilter loop
+        // short-circuits before consulting Columns), but the moment a
+        // PNG-predicted stream lands without an explicit /Columns
+        // entry, `Columns=0` would drive the row-stride loop into an
+        // empty/infinite buffer.
+        return [
+            "Columns"          => $parms['Columns']          ?? new PDFValueSimple(1),
+            "Predictor"        => $parms['Predictor']        ?? new PDFValueSimple(1),
+            "BitsPerComponent" => $parms['BitsPerComponent'] ?? new PDFValueSimple(8),
+            "Colors"           => $parms['Colors']           ?? new PDFValueSimple(1),
+        ];
+    }
+
+    /**
+     * Apply the filter chain to a stream in DECODE direction (FORWARD
+     * order: outermost first, innermost last, per PDF 1.7 §7.4.1 ¶3).
+     *
+     * Unknown filter names emit `p_error()` and return `false`; the caller
+     * is expected to propagate the failure as "stream unchanged" to match
+     * upstream sapp's existing convention.
+     *
+     * This change ships only the FlateDecode arm; PRs #01-#04 in the
+     * docs/upstream-prs/ series extend the switch with the four remaining
+     * standard filters (ASCIIHexDecode, ASCII85Decode, RunLengthDecode,
+     * LZWDecode).
+     *
+     * @param string                $bytes   Raw stream bytes to decode.
+     * @param string[]              $filters Chain of filter names (from `normalise_filter_chain`).
+     * @param array<int, mixed>     $params  Per-filter parameters (from `normalise_decode_parms_chain`).
+     *
+     * @return string|false Decoded bytes on success; `false` on chain failure.
+     */
+    protected static function apply_filter_chain_decode($bytes, array $filters, array $params) {
+        foreach ($filters as $i => $filterName) {
+            $name = ltrim($filterName, '/');
+            switch ($name) {
+                case 'FlateDecode':
+                    $uncompressed = @gzuncompress($bytes);
+                    if ($uncompressed === false) {
+                        p_error('FlateDecode failed: gzuncompress returned false in chain decode');
+                        return false;
+                    }
+                    $flateParams = self::build_flate_params($params[$i] ?? null);
+                    $decoded = self::FlateDecode($uncompressed, $flateParams);
+                    if ($decoded === null) {
+                        // FlateDecode returned via p_error (predictor / colour /
+                        // bit-count mismatch); propagate the failure.
+                        return false;
+                    }
+                    $bytes = $decoded;
+                    break;
+                default:
+                    p_error("unknown compression method /$name in filter chain at position $i");
+                    return false;
+            }
+        }
+        return $bytes;
+    }
+
+    /**
+     * Apply the filter chain to a stream in ENCODE direction (REVERSE
+     * order: innermost first, outermost last, per PDF 1.7 §7.4.1 ¶3).
+     *
+     * Unknown filter names emit `p_error()` and return `false`; the
+     * caller leaves the original `_stream` + `Length` unchanged.
+     *
+     * @param string                $bytes   Plaintext bytes to encode.
+     * @param string[]              $filters Chain of filter names (from `normalise_filter_chain`).
+     * @param array<int, mixed>     $params  Per-filter parameters (currently unused on encode for FlateDecode).
+     *
+     * @return string|false Encoded bytes on success; `false` on chain failure.
+     */
+    protected static function apply_filter_chain_encode($bytes, array $filters, array $params) {
+        foreach (array_reverse($filters, true) as $i => $filterName) {
+            $name = ltrim($filterName, '/');
+            switch ($name) {
+                case 'FlateDecode':
+                    $compressed = @gzcompress($bytes);
+                    if ($compressed === false) {
+                        p_error('FlateDecode failed: gzcompress returned false in chain encode');
+                        return false;
+                    }
+                    $bytes = $compressed;
+                    break;
+                default:
+                    p_error("unknown compression method /$name in filter chain at position $i");
+                    return false;
+            }
+        }
+        return $bytes;
+    }
+
+    /**
      * Gets the stream of the object
      * @return stream a string that contains the stream of the object
      */
     public function get_stream($raw = true) {
         if ($raw === true)
             return $this->_stream;
-        if (isset($this->_value['Filter'])) {
-            switch ($this->_value['Filter']) {
-                case '/FlateDecode':
-                    $DecodeParams = $this->_value['DecodeParms']??[];
-                    $params = [
-                        "Columns" => $DecodeParams['Columns']??new PDFValueSimple(0),
-                        "Predictor" => $DecodeParams['Predictor']??new PDFValueSimple(1),
-                        "BitsPerComponent" => $DecodeParams['BitsPerComponent']??new PDFValueSimple(8),
-                        "Colors" => $DecodeParams['Colors']??new PDFValueSimple(1)
-                    ];
-                    return self::FlateDecode(gzuncompress($this->_stream), $params);
-                    
-                    break;
-                default:
-                    return p_error('unknown compression method ' . $this->_value['Filter']);
-            }
+
+        $filters = self::normalise_filter_chain($this->_value['Filter'] ?? null);
+        if (count($filters) === 0) {
+            // No filtering — pass-through.
+            return $this->_stream;
         }
-        return $this->_stream;
+
+        $params = self::normalise_decode_parms_chain(
+            $this->_value['DecodeParms'] ?? null,
+            count($filters)
+        );
+
+        $decoded = self::apply_filter_chain_decode($this->_stream, $filters, $params);
+        if ($decoded === false) {
+            // Chain failed (unknown filter or codec error). The
+            // pre-refactor behaviour was `return p_error(...)`, and
+            // `p_error` defaults its `$retval` to `false` — so legacy
+            // callers using the `if ($decoded === false) continue;`
+            // idiom (e.g. `PDFDoc::replace_text_in_document`) get the
+            // same skip semantics they did before the dispatcher
+            // refactor. The failing arm already emitted `p_error`.
+            return false;
+        }
+
+        return $decoded;
     }
     /**
      * Sets the stream for the object (overwrites a previous existing stream)
@@ -244,17 +434,34 @@ class PDFObject implements ArrayAccess {
             $this->_stream = $stream;
             return;
         }
-        if (isset($this->_value['Filter'])) {
-            switch ($this->_value['Filter']) {
-                case '/FlateDecode':
-                    $stream = gzcompress($stream);
-                    break;
-                default:
-                    p_error('unknown compression method ' . $this->_value['Filter']);
-            }
+
+        $filters = self::normalise_filter_chain($this->_value['Filter'] ?? null);
+        if (count($filters) === 0) {
+            // No filtering — store plaintext directly. /Filter being
+            // absent or an empty array is spec-legal for "uncompressed
+            // stream" (PDF 1.7 §7.4.1 ¶2).
+            $this->_value['Length'] = strlen($stream);
+            $this->_stream = $stream;
+            return;
         }
-        $this->_value['Length'] = strlen($stream);
-        $this->_stream = $stream;
+
+        $params = self::normalise_decode_parms_chain(
+            $this->_value['DecodeParms'] ?? null,
+            count($filters)
+        );
+
+        $encoded = self::apply_filter_chain_encode($stream, $filters, $params);
+        if ($encoded === false) {
+            // Chain failed — leave `_stream` + `Length` unchanged per
+            // the D4 fail-safe rule. The failing arm already emitted
+            // `p_error`; callers can detect via the unchanged Length.
+            return;
+        }
+
+        // Preserve the original `/Filter` shape (string vs array form)
+        // per D2 — do not flip the persisted shape on write-back.
+        $this->_value['Length'] = strlen($encoded);
+        $this->_stream = $encoded;
     }    
     /**
      * The next functions enble to make use of this object in an array-like manner,
