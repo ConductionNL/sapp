@@ -215,12 +215,18 @@ class PDFObject implements ArrayAccess {
      * Accepts the alphabet `0..9 A..F a..f` plus whitespace plus the
      * EOD marker `>`. Whitespace is stripped before parsing. Odd-length
      * input is padded with a `0` nibble per §7.4.2 ¶3. Bytes after `>`
-     * are ignored. Illegal characters → `p_error()` + return raw input.
+     * are ignored. Illegal characters → `p_error()` + return `false`
+     * (matching the chain dispatcher's `=== false` fail-safe and
+     * upstream `p_error`'s default return semantics; the chain arm
+     * MUST short-circuit on failure so downstream filters do not see
+     * corrupted bytes).
      *
      * @param string $_stream Encoded stream bytes.
      * @param mixed  $params  Unused (ASCIIHexDecode takes no parameters per Table 5).
      *
-     * @return string|false Decoded binary bytes; original stream on illegal-character failure.
+     * @return string|false Decoded binary bytes on success; `false` on
+     *                      illegal-character or hex2bin failure so the
+     *                      filter chain aborts cleanly.
      */
     protected static function ASCIIHexDecode($_stream, $params) {
         // Find the EOD marker; everything after `>` is ignored. EOD is
@@ -235,7 +241,7 @@ class PDFObject implements ArrayAccess {
         // Validate the alphabet.
         if (preg_match('/[^0-9A-Fa-f]/', $compact) === 1) {
             p_error('ASCIIHexDecode: illegal character in encoded stream');
-            return $_stream;
+            return false;
         }
 
         // Odd-length: pad the trailing nibble with `0` per §7.4.2 ¶3.
@@ -243,12 +249,15 @@ class PDFObject implements ArrayAccess {
             $compact .= '0';
         }
 
-        $bytes = @hex2bin($compact);
+        // The alphabet check above guarantees `hex2bin` can't legitimately
+        // fail here — drop the historical `@` suppression so unexpected
+        // failures surface in PHP's error reporting.
+        $bytes = hex2bin($compact);
         if ($bytes === false) {
-            // Defensive — every char passed the alphabet check, but pair
-            // up an unexpected ASCII case via the safe fallback.
+            // Defensive — paired-validation passed but hex2bin still
+            // disagreed. Fail-safe per the chain dispatcher contract.
             p_error('ASCIIHexDecode: hex2bin failed despite alphabet validation');
-            return $_stream;
+            return false;
         }
         return $bytes;
     }
@@ -274,6 +283,12 @@ class PDFObject implements ArrayAccess {
         $wrapped = chunk_split($hex, 80, "\n");
         // chunk_split appends a trailing separator; trim it before the EOD.
         $wrapped = rtrim($wrapped, "\n");
+        // If the final hex chunk lands exactly on the 80-col boundary,
+        // appending `>` would push that line to 81 chars. Insert a
+        // newline before the EOD so no line exceeds 80.
+        if (strlen($hex) % 80 === 0) {
+            return $wrapped . "\n>";
+        }
         return $wrapped . '>';
     }
 

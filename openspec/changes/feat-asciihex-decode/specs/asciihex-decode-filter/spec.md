@@ -59,14 +59,21 @@ For any input byte string `$P`, `ASCIIHexDecode(ASCIIHexEncode($P, null), null)`
 
 ### Requirement: ASCIIHexDecode SHALL fail safely on illegal characters
 
-When the decoder encounters a character outside the alphabet plus whitespace plus EOD, it MUST call `p_error()` with a message identifying the failure and MUST return the input bytes unchanged.
+When the decoder encounters a character outside the alphabet plus whitespace plus EOD, it MUST call `p_error()` with a message identifying the failure and MUST return `false` (matching upstream `p_error`'s default return + the chain dispatcher's `=== false` short-circuit contract). It MUST NOT return the raw input bytes — that would let downstream filters in a chain see corrupted bytes.
 
 #### Scenario: Illegal character fails safely
 
-- **WHEN** the encoded stream is `48656C!6C6F>` (contains `!`)
-- **THEN** the decoder MUST call `p_error()` with a message naming the illegal character
-- **AND** the return value MUST equal the original encoded stream (unchanged)
-- **AND** no exception MUST be thrown
+- GIVEN the encoded stream is `48656C!6C6F>` (contains `!`)
+- WHEN `ASCIIHexDecode` is invoked
+- THEN the decoder MUST call `p_error()` with a message naming the illegal character
+- AND the return value MUST be `false` (so the chain dispatcher's `if ($decoded === false) return false;` arm fires)
+- AND no exception MUST be thrown
+
+#### Scenario: Chain-failure propagation on outer-ASCIIHex layer
+
+- GIVEN an object with `/Filter [/ASCIIHexDecode /FlateDecode]` and a raw `_stream` whose ASCIIHex layer contains an illegal character
+- WHEN `get_stream(false)` is invoked
+- THEN the chain dispatcher MUST short-circuit at the ASCIIHex arm and return `false`; the inner `FlateDecode` arm MUST NOT see the malformed bytes
 
 ## MODIFIED Requirements
 
