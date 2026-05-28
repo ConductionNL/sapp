@@ -69,3 +69,8 @@ If the bit stream demands codes after the dictionary is full at 4096 entries wit
 - **OQ1**: TIFF predictor (`Predictor` values 2 and 3) — implement now or defer? **Provisional**: defer until a real-world fixture demonstrates the need. PNG predictor (values 10-15) covers the modern case.
 
 - **OQ2**: Should the encoder emit a clear code at the start of every stream (Acrobat-compatible) or only on overflow (minimal-output)? **Provisional**: emit on the start (Acrobat-style). Adds ~2 bytes but maximises reader compatibility.
+
+## Migration Plan
+
+Strictly additive change. No migration required for consumers — string-form callers (and unaware-of-this-change callers) observe byte-for-byte identical behaviour after merge. Rollback path is a clean revert of the commit.
+

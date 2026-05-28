@@ -82,7 +82,7 @@ The existing `examples/poc-replace-text.php` validation gate proves the single-F
 
 A genuine two-filter `[/<filter-a> /<filter-b>]` round-trip — one that would prove decode/encode ORDERING is correct in the dispatcher — requires a second implemented filter and is therefore deferred to upstream-PRs #01-#04. Each of those PRs' verification gates extends `poc-filter-chain-roundtrip.php` with a two-filter test pairing the new codec with `/FlateDecode`. The chain-ordering scenario in `spec.md` REQ-1 / REQ-2 is locked at the spec layer but un-exercised by this PR's gate alone; the four follow-up PRs are jointly responsible for proving the ordering by induction.
 
-**Alternative considered:** defer chain-aware tests until PR `#01` (when there's a real second filter to chain). **Rejected** — the dispatch behaviour is the entire contract of this PR; testing it via the stub path locks the contract in before any real filter depends on it.
+**Alternative considered:** defer chain-aware tests until upstream-PR #01 (when there's a real second filter to chain). **Rejected** — the dispatch behaviour is the entire contract of this PR; testing it via the stub path locks the contract in before any real filter depends on it.
 
 ## Risks / Trade-offs
 
@@ -92,13 +92,13 @@ A genuine two-filter `[/<filter-a> /<filter-b>]` round-trip — one that would p
 
 - **Trade-off**: We commit to applying filters in a specific order that's normative for the PDF 1.7 spec but contrary to the way some PDF inspectors visualise the chain (some inspectors show outermost-first regardless of operation). → **Mitigation**: the rule is in the dispatcher's PHPDoc with the §7.4.1 ¶3 reference; tests anchor the ordering with explicit `encode(decode($x)) === $x` round-trips.
 
-- **Trade-off**: Adding a chain dispatcher without any second filter to chain means the new helper is technically dead code until PR `#01` lands. → **Mitigation**: the stub-based test in D6 exercises the dispatcher today; PR `#01` only needs to swap the stub `case` for a real `case`.
+- **Trade-off**: Adding a chain dispatcher without any second filter to chain means the new helper is technically dead code until upstream-PR #01 lands. → **Mitigation**: the stub-based test in D6 exercises the dispatcher today; upstream-PR #01 only needs to swap the stub `case` for a real `case`.
 
 - **Trade-off**: Choosing `p_error()` over an exception means callers won't be jolted into handling failures explicitly. → **Mitigation**: this is upstream convention. We document the failure mode clearly in PHPDoc; the `p_error()` log gives operators the signal they need.
 
 ## Migration Plan
 
-No migration is needed for consumers. The change is strictly additive on the input shape: callers handing in a string-form `/Filter` continue to work; callers (mostly OR-side once PR `#01`–`#04` land) handing in array-form `/Filter` start working where they were silently broken before. No data migrations, no schema changes, no version bumps required on `dealfonso/sapp` consumers.
+No migration is needed for consumers. The change is strictly additive on the input shape: callers handing in a string-form `/Filter` continue to work; callers (mostly OR-side once upstream-PR #01–`#04` land) handing in array-form `/Filter` start working where they were silently broken before. No data migrations, no schema changes, no version bumps required on `dealfonso/sapp` consumers.
 
 For the rollback story: revert the single commit on `feat-filter-chain-dispatch`. Because all behaviour for string-form `/Filter` is preserved exactly, the revert is safe even if downstream code has already started using the array form (it just resumes failing in the same way it failed before this change).
 
