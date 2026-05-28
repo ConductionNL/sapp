@@ -33,3 +33,7 @@ This helper is a self-contained utility that text-replacement code (PR #08) call
   - Other text-showing operators (`'` and `"`) — these don't take kerning arrays.
   - Font / text-state tracking — the helper rewrites TJ-array shape only; it doesn't track `Tf`/`Tm` state.
   - Optimal-kerning preservation (we discard all numbers; PR #08 documents the loss).
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-tj-flattening/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/tj-flattening/spec.md`). Key as-shipped facts: D2 split shape preserved (leading TJ array + placeholder Tj + trailing TJ array per match boundary); multi-match in same TJ supported via iterative re-resolve loop; numeric tokenizer rejects scientific notation per PDF 1.7 §7.3.3; odd-length hex padded with `0` per §7.3.4.3; comments + spec-defined whitespace honoured inside TJ arrays.
