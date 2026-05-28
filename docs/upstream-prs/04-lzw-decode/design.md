@@ -62,3 +62,8 @@ We won't typically write LZW back to a document — the consumer's text-replacem
 | PNG-predictor refactor introduces a regression in FlateDecode | Low (verbatim move) | The existing FlateDecode test fixtures MUST decode byte-equal post-refactor; one verification step in the PR |
 | LZW encoder produces non-decodable output | Low | Round-trip every fixture (encode then decode); discrepancy fails the PR |
 | Patent concerns | None (expired 2003) | LZW patents expired worldwide by 2004; PDF spec uses the algorithm without restriction |
+
+
+---
+
+> **Implementation note**: canonical design + D1–D6 decision log live in `openspec/changes/feat-lzw-decode/design.md`. Key as-shipped facts: D6 fail-safe ships as `return false` (not raw stream) on all 4 LZW failure paths — truncated bit stream, dict overflow, KwKwK overflow, code out of range; `applyPngPredictor` returns `string|false` (the original `null` docblock was wrong — it never returned null); the `+1` in `($nextCode + 1) >= $threshold` is the decoder-lag correction, orthogonal to EarlyChange (both EarlyChange=0 and EarlyChange=1 work with it). Pre-existing upstream PNG Sub-filter bug (`$data[$i] = ($data[$i] + $data[$i-1]) % 256` doing string-arithmetic on single-character strings) fixed inline since LZW now reaches the same code path. Carried-over Flate limitations (Predictor=2 TIFF rejected, Colors≠1 rejected, Paeth/Average filter bytes rejected) now apply to LZW too — Predictor=15 (auto-select) image streams may silently fail.

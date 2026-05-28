@@ -39,3 +39,8 @@
 - [ ] 6.3 No new dependencies.
 - [ ] 6.4 LZW round-trip on every fixture.
 - [ ] 6.5 REQ-01 through REQ-06 each have a passing verification step.
+
+
+---
+
+> **Implementation note**: canonical task list lives in `openspec/changes/feat-lzw-decode/tasks.md` (kept up to date with the `return false` failure-path semantics, the `applyPngPredictor` docblock fix, and the new Sub-filter / dict-overflow / predictor-rejection test fixtures).

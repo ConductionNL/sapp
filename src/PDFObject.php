@@ -134,6 +134,37 @@ class PDFObject implements ArrayAccess {
         return $this->_value;
     }
     protected static function FlateDecode($_stream, $params) {
+        // Behaviour preserved exactly for backward compatibility. The
+        // predictor logic moved into `applyPngPredictor` (D4 / PR #04)
+        // so `LZWDecode` can reuse it without duplicating the loop.
+        return self::applyPngPredictor($_stream, $params);
+    }
+
+    /**
+     * Apply the PNG-family predictor (PDF 1.7 §7.4.4.4 Table 9) to an
+     * already-decompressed stream.
+     *
+     * Lifted out of `FlateDecode` so both `FlateDecode` and
+     * `LZWDecode` can share the row-filter inversion loop. Predictor
+     * value 1 (the default) is a no-op pass-through; PNG predictors
+     * 10-15 select per-row filter strategies; non-PNG predictors are
+     * rejected via `p_error`. `Colors` and `BitsPerComponent` are
+     * checked against the only supported values (1 colour, 8 bits)
+     * — the wider parameter space matters only for image streams.
+     *
+     * @param string               $_stream Already-decompressed bytes.
+     * @param array<string, mixed> $params  Predictor / Columns / BitsPerComponent / Colors.
+     *
+     * @return string|false Predictor-inverted bytes on success; `false`
+     *                      on parameter rejection (Predictor outside
+     *                      {1,10..15}, Colors≠1, BitsPerComponent≠8, or
+     *                      an unsupported per-row filter byte such as
+     *                      PNG Paeth / Average). Callers MUST check
+     *                      `=== false` (matching `p_error()`'s default
+     *                      return) — earlier versions of this method
+     *                      documented `null` but never returned it.
+     */
+    protected static function applyPngPredictor($_stream, $params) {
         switch ($params["Predictor"]->get_int()) {
             case 1:
                     return $_stream;
@@ -187,9 +218,17 @@ class PDFObject implements ArrayAccess {
             switch ($filter_byte) {
                 case 0: 
                     break;
-                case 1: 
-                    for ($i = 1; $i < $columns; $i++)
-                        $data[$i] = ($data[$i] + $data[$i-1]) % 256;
+                case 1:
+                    // PNG Sub filter: pixel[i] = pixel[i] + pixel[i-1].
+                    // ord/chr wrapping required because $data is a PHP
+                    // string — direct `+` on single-character strings
+                    // coerces to numeric (`'a'+'b' = 0+0 = 0`) and
+                    // produces broken output for non-numeric bytes.
+                    // This was a latent upstream bug; the right time to
+                    // fix it is now that LZWDecode also routes through.
+                    for ($i = 1; $i < $columns; $i++) {
+                        $data[$i] = chr((ord($data[$i]) + ord($data[$i-1])) % 256);
+                    }
                     break;
                 case 2: 
                     for ($i = 0; $i < $columns; $i++) {
@@ -207,6 +246,313 @@ class PDFObject implements ArrayAccess {
 
         // p_debug_var($decoded->show_bytes($columns));
         return $decoded->get_raw();
+    }
+
+    /**
+     * Read a single variable-width MSB-first code from an LZW bit stream.
+     *
+     * PDF 1.7 §7.4.4.2 ¶3: codes are packed high-order-bit-first into
+     * the encoded byte stream. The caller maintains the bit position
+     * (in bits, not bytes) across calls; this helper advances it by
+     * exactly `$codeWidth` bits and returns the integer value.
+     *
+     * Returns `null` when the bit stream is exhausted (fewer than
+     * `$codeWidth` bits remain).
+     *
+     * @param string $stream    Encoded byte stream.
+     * @param int    $bitPos    Current bit position (passed by reference; advanced on success).
+     * @param int    $codeWidth Number of bits to read (9-12 for LZW).
+     *
+     * @return int|null
+     */
+    protected static function lzw_read_code($stream, &$bitPos, $codeWidth) {
+        $totalBits = strlen($stream) * 8;
+        if ($bitPos + $codeWidth > $totalBits) {
+            return null;
+        }
+
+        $code = 0;
+        $bitsRemaining = $codeWidth;
+        while ($bitsRemaining > 0) {
+            $byteIndex = intdiv($bitPos, 8);
+            $bitOffsetInByte = $bitPos % 8;
+            $bitsAvailableInByte = 8 - $bitOffsetInByte;
+            $bitsToTake = min($bitsRemaining, $bitsAvailableInByte);
+
+            $byte = ord($stream[$byteIndex]);
+            $shifted = ($byte >> ($bitsAvailableInByte - $bitsToTake)) & ((1 << $bitsToTake) - 1);
+            $code = ($code << $bitsToTake) | $shifted;
+
+            $bitPos += $bitsToTake;
+            $bitsRemaining -= $bitsToTake;
+        }
+        return $code;
+    }
+
+    /**
+     * Append a variable-width MSB-first code to an LZW bit stream buffer.
+     *
+     * Companion to `lzw_read_code`. The caller maintains a 32-bit
+     * pending-bits register (`$pending`) and a count of bits in it
+     * (`$pendingBits`); this helper appends the code and flushes any
+     * complete bytes to the output buffer.
+     *
+     * @param string $out         Output byte buffer (passed by reference).
+     * @param int    $pending     Pending bits register (≤ 31 bits, passed by reference).
+     * @param int    $pendingBits Count of valid bits in $pending (passed by reference).
+     * @param int    $code        Code value to write.
+     * @param int    $codeWidth   Number of bits to write.
+     *
+     * @return void
+     */
+    protected static function lzw_write_code(&$out, &$pending, &$pendingBits, $code, $codeWidth) {
+        $pending = ($pending << $codeWidth) | $code;
+        $pendingBits += $codeWidth;
+        while ($pendingBits >= 8) {
+            $shift = $pendingBits - 8;
+            $byte = ($pending >> $shift) & 0xFF;
+            $out .= chr($byte);
+            $pendingBits -= 8;
+            $pending = $pending & ((1 << $pendingBits) - 1);
+        }
+    }
+
+    /**
+     * Decode an LZWDecode-encoded stream per PDF 1.7 §7.4.4.
+     *
+     * Variable-width LZW: 9-12 bit codes, MSB-first, with reserved
+     * codes 256 (clear table) and 257 (EOD). User codes start at 258.
+     * On clear: reset dictionary + reset code width to 9. On EOD: stop.
+     * The KwKwK special case (next code equals next-to-be-assigned
+     * dictionary index) is handled per the canonical LZW rule.
+     *
+     * `/DecodeParms/EarlyChange` (default 1 per §7.4.4.3 Table 8) controls
+     * when the code width advances: with EarlyChange=1, after filling
+     * `2^width - 1` entries; with EarlyChange=0, after `2^width` entries.
+     *
+     * After LZW decode, the PNG predictor (if specified via
+     * /DecodeParms/Predictor >= 10) is applied via `applyPngPredictor`.
+     *
+     * Dictionary overflow without an intervening clear code, truncated
+     * bit stream (EOF before EOD code 257), or out-of-range code → all
+     * `p_error()` + `return false` per the chain dispatcher's `=== false`
+     * short-circuit contract; downstream filters MUST NOT see partial
+     * output. Predictor rejection inside `applyPngPredictor` also
+     * propagates as `false`.
+     *
+     * @param string $_stream Encoded byte stream.
+     * @param mixed  $params  /DecodeParms (Predictor, EarlyChange, Columns, Colors, BitsPerComponent).
+     *
+     * @return string|false Decoded bytes on success; `false` on any
+     *                      truncation / overflow / out-of-range /
+     *                      predictor-rejection failure.
+     */
+    protected static function LZWDecode($_stream, $params) {
+        $earlyChange = 1;
+        if ($params !== null && isset($params['EarlyChange'])) {
+            $earlyChange = (int) (string) $params['EarlyChange'];
+        }
+
+        $CLEAR = 256;
+        $EOD = 257;
+        $FIRST_USER_CODE = 258;
+        $MAX_DICT_SIZE = 4096;
+
+        $resetDict = function() use ($FIRST_USER_CODE) {
+            $dict = [];
+            for ($i = 0; $i < 256; $i++) {
+                $dict[$i] = chr($i);
+            }
+            // Reserved entries (256/257) intentionally unset.
+            return [$dict, $FIRST_USER_CODE];
+        };
+
+        [$dict, $nextCode] = $resetDict();
+        $codeWidth = 9;
+        $bitPos = 0;
+        $out = '';
+        $prev = null;
+
+        while (true) {
+            $code = self::lzw_read_code($_stream, $bitPos, $codeWidth);
+            if ($code === null) {
+                // Truncated input without EOD — fail-safe.
+                p_error('LZWDecode: bit stream exhausted before EOD code (257)');
+                return false;
+            }
+            if ($code === $EOD) {
+                break;
+            }
+            if ($code === $CLEAR) {
+                [$dict, $nextCode] = $resetDict();
+                $codeWidth = 9;
+                $prev = null;
+                continue;
+            }
+
+            // Standard case: code exists in dictionary.
+            if (isset($dict[$code])) {
+                $entry = $dict[$code];
+                $out .= $entry;
+                if ($prev !== null) {
+                    if ($nextCode >= $MAX_DICT_SIZE) {
+                        p_error('LZWDecode: dictionary overflow at index '.$nextCode.' with no clear code');
+                        return false;
+                    }
+                    $dict[$nextCode] = $prev . $entry[0];
+                    $nextCode++;
+                }
+                $prev = $entry;
+            } else if ($code === $nextCode && $prev !== null) {
+                // KwKwK special case.
+                $entry = $prev . $prev[0];
+                $out .= $entry;
+                if ($nextCode >= $MAX_DICT_SIZE) {
+                    p_error('LZWDecode: dictionary overflow on KwKwK at index '.$nextCode);
+                    return false;
+                }
+                $dict[$nextCode] = $entry;
+                $nextCode++;
+                $prev = $entry;
+            } else {
+                p_error('LZWDecode: code '.$code.' out of range (nextCode='.$nextCode.')');
+                return false;
+            }
+
+            // Code-width advance. Two independent concerns ride this
+            // line; documenting both so future readers don't conflate
+            // them:
+            //
+            // (1) Decoder-lag correction. The decoder's dictionary
+            //     trails the encoder's by exactly one entry (the first
+            //     post-CLEAR read doesn't add an entry because $prev is
+            //     still null). The `+1` in `($nextCode + 1)` is the
+            //     fix for that off-by-one — it stays in lockstep with
+            //     the encoder regardless of EarlyChange.
+            //
+            // (2) EarlyChange. PDF 1.7 §7.4.4.3 Table 8 / Adobe Tech
+            //     Note 5603: with EarlyChange=1 (default), the width
+            //     advances after filling 2^width − 1 entries; with
+            //     EarlyChange=0, after 2^width. That's why the
+            //     threshold subtracts `$earlyChange`.
+            //
+            // The two adjustments are orthogonal. The `+1` does not
+            // depend on EarlyChange; both EarlyChange settings work
+            // correctly with it.
+            $threshold = (1 << $codeWidth) - $earlyChange;
+            if (($nextCode + 1) >= $threshold && $codeWidth < 12) {
+                $codeWidth++;
+            }
+        }
+
+        // Apply PNG predictor if specified.
+        if ($params !== null && isset($params['Predictor'])) {
+            $predictor = (int) (string) $params['Predictor'];
+            if ($predictor >= 10) {
+                $flateParams = self::build_flate_params($params);
+                $predicted = self::applyPngPredictor($out, $flateParams);
+                if ($predicted === false) {
+                    // p_error already emitted inside the predictor;
+                    // propagate the dispatcher's `=== false` short-circuit
+                    // contract upward so downstream chain filters don't
+                    // see the half-decoded buffer.
+                    return false;
+                }
+                $out = $predicted;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Encode bytes via LZWEncode per PDF 1.7 §7.4.4.
+     *
+     * Emits a leading clear code (OQ2 — Acrobat-compatible), runs the
+     * standard LZW state machine emitting variable-width codes 9-12
+     * bits MSB-first, and terminates with the EOD code (257). Honours
+     * the same `/DecodeParms/EarlyChange` value as the decoder so the
+     * round-trip is symmetric.
+     *
+     * On dictionary overflow at 4096 entries: emit a clear code and
+     * continue with a fresh 9-bit dictionary.
+     *
+     * @param string $_stream Raw input bytes.
+     * @param mixed  $params  /DecodeParms (EarlyChange).
+     *
+     * @return string Encoded bit stream.
+     */
+    protected static function LZWEncode($_stream, $params) {
+        $earlyChange = 1;
+        if ($params !== null && isset($params['EarlyChange'])) {
+            $earlyChange = (int) (string) $params['EarlyChange'];
+        }
+
+        $CLEAR = 256;
+        $EOD = 257;
+        $FIRST_USER_CODE = 258;
+        $MAX_DICT_SIZE = 4096;
+
+        $resetDict = function() use ($FIRST_USER_CODE) {
+            $dict = [];
+            for ($i = 0; $i < 256; $i++) {
+                $dict[chr($i)] = $i;
+            }
+            return [$dict, $FIRST_USER_CODE];
+        };
+
+        $out = '';
+        $pending = 0;
+        $pendingBits = 0;
+        [$dict, $nextCode] = $resetDict();
+        $codeWidth = 9;
+
+        // Emit leading clear code (Acrobat-compatible).
+        self::lzw_write_code($out, $pending, $pendingBits, $CLEAR, $codeWidth);
+
+        $len = strlen($_stream);
+        if ($len > 0) {
+            $w = $_stream[0];
+            for ($i = 1; $i < $len; $i++) {
+                $k = $_stream[$i];
+                $wk = $w . $k;
+                if (isset($dict[$wk])) {
+                    $w = $wk;
+                } else {
+                    // Emit code for $w.
+                    self::lzw_write_code($out, $pending, $pendingBits, $dict[$w], $codeWidth);
+
+                    if ($nextCode >= $MAX_DICT_SIZE) {
+                        // Overflow: emit clear, reset.
+                        self::lzw_write_code($out, $pending, $pendingBits, $CLEAR, $codeWidth);
+                        [$dict, $nextCode] = $resetDict();
+                        $codeWidth = 9;
+                    } else {
+                        $dict[$wk] = $nextCode;
+                        $nextCode++;
+                        $threshold = (1 << $codeWidth) - $earlyChange;
+                        if ($nextCode >= $threshold && $codeWidth < 12) {
+                            $codeWidth++;
+                        }
+                    }
+
+                    $w = $k;
+                }
+            }
+            // Emit final code for $w.
+            self::lzw_write_code($out, $pending, $pendingBits, $dict[$w], $codeWidth);
+        }
+
+        // EOD code.
+        self::lzw_write_code($out, $pending, $pendingBits, $EOD, $codeWidth);
+
+        // Flush remaining bits with zero padding.
+        if ($pendingBits > 0) {
+            $byte = ($pending << (8 - $pendingBits)) & 0xFF;
+            $out .= chr($byte);
+        }
+
+        return $out;
     }
 
     /**
@@ -800,6 +1146,13 @@ class PDFObject implements ArrayAccess {
                     }
                     $bytes = $decoded;
                     break;
+                case 'LZWDecode':
+                    $decoded = self::LZWDecode($bytes, $params[$i] ?? null);
+                    if ($decoded === false) {
+                        return false;
+                    }
+                    $bytes = $decoded;
+                    break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");
                     return false;
@@ -841,6 +1194,9 @@ class PDFObject implements ArrayAccess {
                     break;
                 case 'ASCII85Decode':
                     $bytes = self::ASCII85Encode($bytes, $params[$i] ?? null);
+                    break;
+                case 'LZWDecode':
+                    $bytes = self::LZWEncode($bytes, $params[$i] ?? null);
                     break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");

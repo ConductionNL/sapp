@@ -19,3 +19,8 @@ LZW is bigger than the prior three decoders (~80 LOC for the algorithm + a small
 - **Refactor risk:** small — the extracted PNG-predictor function is byte-identical to the current FlateDecode predictor logic; existing FlateDecode tests must still pass.
 - **Two-PR split option:** if the maintainer prefers, split into (a) PNG-predictor refactor as a no-behaviour-change PR, (b) LZWDecode consuming the helper. Lower-risk staging at a small review-overhead cost. See `issue.md` § "Refactor note" — open offer in the upstream issue.
 - **Out of scope:** filter chaining (PR #05), the rare `EarlyChange = 0` LZW mode (`EarlyChange = 1` is the standard; we support that path).
+
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-lzw-decode/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/lzw-decode-filter/spec.md`). Key as-shipped facts: all four failure paths (truncated bit stream, dict overflow, KwKwK overflow, out-of-range code) return `false` per the chain dispatcher's `=== false` contract; `applyPngPredictor` returns `string|false` (docblock previously said `null` but that was wrong); the `+1` in `($nextCode + 1) >= $threshold` is the decoder-lag correction (orthogonal to EarlyChange — both work with it).

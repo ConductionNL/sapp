@@ -103,16 +103,46 @@ When `/DecodeParms` specifies `Predictor >= 10` (PNG predictors), the decoder MU
 - WHEN `LZWDecode` is invoked with `Predictor = 12` and the same `Colors` / `BitsPerComponent` / `Columns` parameters as a `FlateDecode` call
 - THEN the predictor output MUST match `FlateDecode`'s output byte-for-byte for an equivalent decompressed stream
 
-### REQ-005: LZWDecode SHALL fail safely on dictionary overflow
+### REQ-005: LZWDecode SHALL fail safely on malformed input
 
-If the bit stream demands codes beyond the 4096-entry dictionary limit without an intervening clear code, the decoder MUST call `p_error()` and MUST return the raw input bytes unchanged.
+On any of the following malformed-input conditions, the decoder MUST call `p_error()` and MUST return `false` (matching `p_error()`'s default return + the chain dispatcher's `=== false` short-circuit contract; downstream filters MUST NOT observe a partially-decoded buffer):
+
+1. Truncated bit stream (`lzw_read_code` exhausts the input before reading the EOD code 257).
+2. Dictionary overflow at index 4096 without an intervening clear code (standard path).
+3. Dictionary overflow at index 4096 during the KwKwK special case.
+4. Out-of-range code (code is not yet assigned and is not `$nextCode` either).
+5. Predictor rejection — `applyPngPredictor` returns `false` for an unsupported `Predictor` / `Colors` / `BitsPerComponent` setting, OR an unsupported per-row PNG filter byte (Paeth = 4 / Average = 3 currently rejected, mirroring the upstream `FlateDecode` limitation).
 
 #### Scenario: Dictionary overflow
 
 - GIVEN the input is a synthetic LZW stream crafted to produce more than 4096 distinct codes without a clear code
 - WHEN `LZWDecode` is invoked
 - THEN the decoder MUST call `p_error()`
-- AND MUST return the original input bytes unchanged
+- AND the return value MUST be `false`
+
+#### Scenario: Truncated bit stream
+
+- GIVEN the encoded stream ends before an EOD code (257) is read
+- WHEN `LZWDecode` is invoked
+- THEN the return value MUST be `false`
+
+#### Scenario: Out-of-range code
+
+- GIVEN the encoded stream contains a code beyond `$nextCode` (not yet assigned and not the KwKwK special case)
+- WHEN `LZWDecode` is invoked
+- THEN the return value MUST be `false`
+
+#### Scenario: Predictor parameter rejection propagates
+
+- GIVEN `/DecodeParms` specifies `Predictor = 15` (PNG auto) and `Colors = 3` (RGB — not supported in this version; the upstream `applyPngPredictor` allows only `Colors = 1`)
+- WHEN `LZWDecode` is invoked
+- THEN `applyPngPredictor` MUST return `false` and `LZWDecode` MUST propagate the `false` return rather than feeding the half-decoded buffer downstream
+
+#### Scenario: Chain-failure propagation on outer-LZW layer
+
+- GIVEN an object with `/Filter [/LZWDecode /FlateDecode]` and a raw `_stream` whose LZW layer is truncated
+- WHEN `get_stream(false)` is invoked
+- THEN the chain dispatcher MUST short-circuit at the LZW arm and return `false`; the inner `FlateDecode` arm MUST NOT see the partial buffer
 
 ## MODIFIED Requirements
 
