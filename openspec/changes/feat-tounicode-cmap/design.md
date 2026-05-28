@@ -21,12 +21,12 @@ The forward direction (Unicode → CID sequence) is needed to emit the placehold
 - Parse ToUnicode CMap streams correctly for the Adobe-Distiller / Word-emitted shape (covers >99% of in-the-wild Identity-H subset fonts).
 - Build forward + reverse maps per font referenced by the page being processed.
 - Match the needle in text space: concatenate the resolved Unicode characters from text-showing operators in source order, find the needle, identify the byte ranges in the content stream that contributed to the match.
-- Replace the matched byte ranges with a placeholder encoded via the active font's forward map. If the forward map can't encode a placeholder character, emit a `font_encoding_misses` diagnostic and SKIP the substitution (no corruption — PR `#08` handles the recovery).
+- Replace the matched byte ranges with a placeholder encoded via the active font's forward map. If the forward map can't encode a placeholder character, emit a `font_encoding_misses` diagnostic and SKIP the substitution (no corruption — upstream-PR #08 handles the recovery).
 
 **Non-Goals:**
 
-- TJ kerning-array flattening — PR `#07`.
-- Subset-font Helvetica fallback for unencodable placeholders — PR `#08`.
+- TJ kerning-array flattening — upstream-PR #07.
+- Subset-font Helvetica fallback for unencodable placeholders — upstream-PR #08.
 - Vertical writing mode (`Identity-V`) — same code path as `Identity-H` modulo glyph-position semantics; we handle the encoding identically.
 - Right-to-left / bidi text — out of scope for the Woo use case.
 - CIDFont-to-GID maps via `/CIDToGIDMap` — relevant for direct glyph-ID emission but not for our matching layer.
@@ -75,7 +75,7 @@ ToUnicode CMaps can map a CID to a hex string of even length > 4, denoting a seq
 
 - **Risk**: Multi-codepoint ToUnicode targets and NFC normalisation interact badly with naive substring search (a 1-CID source could expand to N Unicode codepoints; a match boundary can split a CID). → **Mitigation**: index every text-showing operator output with `(source_byte_offset, unicode_codepoint_offset)` pairs; only allow matches that align with CID boundaries. Skip and diagnose a `cid_split_mismatch` if the match would cross a CID interior.
 
-- **Risk**: Subset fonts often omit Unicode characters that aren't in the original document. The placeholder `[PERSON: 7]` uses `[`, `]`, `:`, digits, and capital letters — common but not guaranteed. → **Mitigation**: emit `font_encoding_misses` for the unencodable characters; PR `#08` adds the fallback. This PR ships a usable feature for documents where the subset font covers the placeholder.
+- **Risk**: Subset fonts often omit Unicode characters that aren't in the original document. The placeholder `[PERSON: 7]` uses `[`, `]`, `:`, digits, and capital letters — common but not guaranteed. → **Mitigation**: emit `font_encoding_misses` for the unencodable characters; upstream-PR #08 adds the fallback. This PR ships a usable feature for documents where the subset font covers the placeholder.
 
 - **Trade-off**: Building per-page font resolution maps is non-trivial in PDF terms — fonts live in inheritable resources that can come from `/Resources` on the page itself, the page tree's `/Resources`, or a `/Form` XObject's `/Resources`. → **Mitigation**: walk the inheritance chain (page → parent pages → catalog) in `resolveFontMap`. Restrict to direct page-level resources for the first pass; widen if real-world fixtures need it.
 
