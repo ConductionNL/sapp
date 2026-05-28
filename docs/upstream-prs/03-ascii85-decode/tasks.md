@@ -23,3 +23,8 @@
 - [ ] 4.1 No regression in FlateDecode / ASCIIHexDecode / RunLengthDecode paths.
 - [ ] 4.2 No new dependencies.
 - [ ] 4.3 REQ-01 through REQ-04 each have a passing verification step.
+
+
+---
+
+> **Implementation note**: canonical task list lives in `openspec/changes/feat-ascii85-decode/tasks.md` (kept up to date with the spec-violation `return false` paths, the new boundary tests, and the dispatcher's bare `'ASCII85Decode'` case-label note).

@@ -33,3 +33,8 @@ Mirror the decoder: 4 input bytes → 5-char ASCII85 group. Final partial group 
 | Int overflow on 32-bit PHP builds | Very low | composer.json requires PHP ≥ 7.4; 64-bit ints required on supported PHP versions |
 | Invalid char in input (e.g. `~` mid-stream not part of `~>`) | Low | Unit-test the `~` followed by non-`>` case; expected behaviour: `p_error` "invalid char" |
 | Empty final group misinterpreted as `z` | Low | Tokenise `z` explicitly BEFORE 5-char grouping; can't be confused |
+
+
+---
+
+> **Implementation note**: canonical design + decision log live in `openspec/changes/feat-ascii85-decode/design.md` (D1–D5). Key as-shipped facts: D4 ships as `return false` on spec violation (illegal char, `z` mid-group, `~` not paired with `>`, 1-char partial group per §7.4.3, overflow beyond `2^32-1`, or PCRE failure); encoder requires 64-bit PHP ints; the spec-imposed maximum 5-char group is `s8W-!` (NOT `uuuuu`, which exceeds the cap).
