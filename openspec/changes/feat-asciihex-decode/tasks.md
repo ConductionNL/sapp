@@ -1,13 +1,13 @@
 ## 1. Pre-flight
 
-- [x] 1.1 Confirm `feat-filter-chain-dispatch` (PR `#05`) is merged into `work/text-replacement` before starting — it's a hard dependency
-- [x] 1.2 Branch off `work/text-replacement` as `feat/asciihex-decode`
+- [x] 1.1 Confirm `feat-filter-chain-dispatch` (upstream-PR #05; fork PR #3) is merged into the integration line OR available as the stack-parent branch
+- [x] 1.2 Branch off `feat/filter-chain-dispatch` as `feat/asciihex-decode` (stacked PR; base is the dispatcher branch, NOT `work/text-replacement` directly — once #05 merges upstream, this PR's base auto-retargets)
 - [x] 1.3 Re-read PDF 1.7 §7.4.2 and confirm decoder rules (whitespace + odd-length + EOD + alphabet)
 
 ## 2. Decode helper
 
 - [x] 2.1 Add `protected static function ASCIIHexDecode($_stream, $params)` in `src/PDFObject.php`, modelled on the existing `FlateDecode` static helper
-- [x] 2.2 Implement the decode state machine: accept hex digits + whitespace, terminate at `>`, pad odd trailing nibble with `0`, fail-safe on illegal characters via `p_error()` + return raw input
+- [x] 2.2 Implement the decode state machine: accept hex digits + whitespace, terminate at `>`, pad odd trailing nibble with `0`, fail-safe on illegal characters via `p_error()` + return `false` (the chain dispatcher's `=== false` short-circuit contract; matches upstream `p_error`'s default return)
 
 ## 3. Encode helper
 
@@ -16,7 +16,7 @@
 
 ## 4. Chain-dispatch integration
 
-- [x] 4.1 Add a `case '/ASCIIHexDecode'` arm to `apply_filter_chain_decode` (introduced in PR `#05`) routing to `self::ASCIIHexDecode(...)`
+- [x] 4.1 Add a `case 'ASCIIHexDecode'` arm to `apply_filter_chain_decode` (introduced in upstream-PR #05; note the dispatcher strips the leading `/` from filter names before the switch — case label is the bare name without slash) routing to `self::ASCIIHexDecode(...)`
 - [x] 4.2 Add the symmetric arm in `apply_filter_chain_encode` routing to `self::ASCIIHexEncode(...)`
 
 ## 5. Tests / verification
