@@ -78,7 +78,11 @@ echo "  streams_scanned:           {$stats['streams_scanned']}\n";
 echo "  content_streams_scanned:   {$stats['content_streams_scanned']}\n";
 echo "  streams_modified:          {$stats['streams_modified']}\n";
 echo "  replacements_per_needle:   " . json_encode($stats['replacements_per_needle']) . "\n";
-echo "  unmatched_needles:         " . json_encode($stats['unmatched_needles']) . "\n\n";
+echo "  unmatched_needles:         " . json_encode($stats['unmatched_needles']) . "\n";
+// Emit the TJ-arrays counter so downstream verification gates can
+// assert "Tj-only fixture leaves tj_arrays_modified == 0" without
+// reaching into the doc surface twice.
+echo "  tj_arrays_modified:        " . ($stats['tj_arrays_modified'] ?? 0) . "\n\n";
 
 // Per the method's docblock, `rebuild = true` is the supported
 // serialisation path after `replace_text_in_document` populates

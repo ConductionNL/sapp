@@ -8,12 +8,15 @@
  *   REQ-2 — Matching across TJ fragment boundaries SHALL succeed
  *   REQ-3 — Splicer SHALL produce the correct shape per match position
  *   REQ-4 — TJ matching SHALL honour CID-boundary alignment
- *   REQ-5 — Diagnostic surface gains tj_arrays_modified
+ *   REQ-5 — TJ parser SHALL adhere to PDF 1.7 tokenisation rules
+ *           (whitespace alphabet, %-comments, no exponent notation,
+ *           odd-length hex pad)
+ *   REQ-6 — Multiple matches in the same TJ SHALL each be spliced
  *
  * Tests the TJ-array handling end-to-end via a synthesised PDF
  * fixture: a WinAnsi Helvetica content stream emitting a sentence as
  * a TJ array with kerning, then verifying that
- * `replaceTextInDocument` produces the expected splice shape.
+ * `replace_text_in_document` produces the expected splice shape.
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -221,13 +224,163 @@ function runReplace(string $pdfBytes, array $substitutions): array
 }
 
 /* ---------------------------------------------------------------- *
+ * REQ-5 — Parser scenarios. These exercise `parseTjArrayContent`
+ * directly via reflection — they don't need a full PDF round-trip
+ * because the contract is purely about how the TJ-array body is
+ * tokenised.
+ * ---------------------------------------------------------------- */
+
+/**
+ * Reflection helper — invoke the private parseTjArrayContent and
+ * return its result (array<entry> on success, null on parse failure).
+ */
+$invokeParseTj = function (string $arrayBody) {
+    $doc = new PDFDoc();
+    $ref = new ReflectionClass(PDFDoc::class);
+    $m = $ref->getMethod('parseTjArrayContent');
+    $m->setAccessible(true);
+    return $m->invoke($doc, $arrayBody);
+};
+
+{
+    // REQ-5 — Numeric tokenizer rejects exponent notation. `1e2`
+    // (which would be the IEEE-style 100) MUST stop at `1`; the
+    // trailing `e2` is then an unexpected token and the parse must
+    // bail (return null), so the outer caller copies the TJ
+    // verbatim without splicing.
+    $entries = $invokeParseTj('<65> 1e2 (foo)');
+    if ($entries !== null) {
+        $failures[] = "REQ-5 (exponent-rejection): expected parse-bail (null) on '1e2' but got " . json_encode($entries);
+    }
+}
+
+{
+    // REQ-5 — Odd-length hex padded with trailing zero.
+    // `<41B>` is 3 hex digits; per PDF 1.7 §7.3.4.3 it MUST decode
+    // to the 2-byte string `\x41\xB0`.
+    $entries = $invokeParseTj('<41B>');
+    if (!is_array($entries) || count($entries) !== 1) {
+        $failures[] = "REQ-5 (odd-length hex pad): expected 1 entry, got " . json_encode($entries);
+    } elseif ($entries[0]['kind'] !== 'text' || $entries[0]['bytes'] !== "\x41\xB0") {
+        $failures[] = "REQ-5 (odd-length hex pad): expected bytes 0x41 0xB0, got " . bin2hex($entries[0]['bytes'] ?? '');
+    }
+}
+
+{
+    // REQ-5 — Comments inside TJ arrays are whitespace-equivalent.
+    // `(A) % suppressed kerning\n -2 (B)` MUST emit [text:A, kern:-2, text:B].
+    $entries = $invokeParseTj("(A) % suppressed kerning\n -2 (B)");
+    if (!is_array($entries) || count($entries) !== 3) {
+        $failures[] = "REQ-5 (comments-as-whitespace): expected 3 entries, got " . json_encode($entries);
+    } else {
+        $shape = array_map(static function ($e) {
+            return $e['kind'] . ($e['kind'] === 'text' ? ':' . $e['bytes'] : ':' . $e['value']);
+        }, $entries);
+        if ($shape !== ['text:A', 'kern:-2', 'text:B']) {
+            $failures[] = "REQ-5 (comments-as-whitespace): expected [text:A,kern:-2,text:B], got " . json_encode($shape);
+        }
+    }
+}
+
+{
+    // REQ-5 — PDF whitespace alphabet (NUL/HT/LF/FF/CR/SP). VT (0x0B)
+    // is NOT whitespace per §7.2.3 Table 1, so a VT before a token
+    // MUST bail the parse (unexpected byte).
+    $entries = $invokeParseTj("(A)\x0B(B)");
+    if ($entries !== null) {
+        $failures[] = "REQ-5 (whitespace-alphabet): expected parse-bail on VT (0x0B), got " . json_encode($entries);
+    }
+    // Conversely, all 6 spec-defined whitespace bytes MUST be skipped.
+    $entries = $invokeParseTj("(A)\x00\x09\x0A\x0C\x0D\x20(B)");
+    if (!is_array($entries) || count($entries) !== 2) {
+        $failures[] = "REQ-5 (whitespace-alphabet): expected 2 entries with all-WS-between, got " . json_encode($entries);
+    }
+}
+
+/* ---------------------------------------------------------------- *
+ * REQ-6 — Multiple matches in the same TJ MUST each be spliced.
+ * Build a TJ fixture where two different needles both appear in
+ * one TJ array (kerning-split per char), and verify both placeholders
+ * land in the output AND both per-needle counters increment.
+ * ---------------------------------------------------------------- */
+{
+    // Concatenated text: "Jan Jansen meets Karel Karelsen here"
+    $pdf = buildTjFixture('', '');  // ignored; we build our own below
+    // Repurpose buildTjFixture to emit a longer phrase containing both needles.
+    $pdf = buildTjFixture('Pre ', ' meets Karel Karelsen here');
+    $result = runReplace($pdf, [
+        'Jan Jansen'      => '[A]',
+        'Karel Karelsen'  => '[B]',
+    ]);
+    if ($result['stats'] === null) {
+        $failures[] = "REQ-6 (two-needles-one-TJ): runReplace produced no stats";
+    } else {
+        if (strpos($result['decoded'], '[A]') === false) {
+            $failures[] = "REQ-6 (two-needles-one-TJ): output missing '[A]'";
+        }
+        if (strpos($result['decoded'], '[B]') === false) {
+            $failures[] = "REQ-6 (two-needles-one-TJ): output missing '[B]'";
+        }
+        if (($result['stats']['replacements_per_needle']['Jan Jansen'] ?? 0) !== 1) {
+            $failures[] = "REQ-6 (two-needles-one-TJ): expected replacements_per_needle['Jan Jansen']=1, got " . ($result['stats']['replacements_per_needle']['Jan Jansen'] ?? 'missing');
+        }
+        if (($result['stats']['replacements_per_needle']['Karel Karelsen'] ?? 0) !== 1) {
+            $failures[] = "REQ-6 (two-needles-one-TJ): expected replacements_per_needle['Karel Karelsen']=1, got " . ($result['stats']['replacements_per_needle']['Karel Karelsen'] ?? 'missing');
+        }
+        if (($result['stats']['tj_arrays_modified'] ?? 0) !== 1) {
+            $failures[] = "REQ-6 (two-needles-one-TJ): expected tj_arrays_modified=1, got " . ($result['stats']['tj_arrays_modified'] ?? 'missing');
+        }
+    }
+}
+
+{
+    // REQ-6 — Same needle twice in the same TJ.
+    // Concatenated text contains "Jan Jansen" twice with intervening
+    // chars; both occurrences MUST be spliced and the per-needle
+    // counter MUST reach 2.
+    $pdf = buildTjFixture('Pre ', ' and Jan Jansen again');
+    $result = runReplace($pdf, ['Jan Jansen' => '[A]']);
+    if ($result['stats'] === null) {
+        $failures[] = "REQ-6 (same-needle-twice): runReplace produced no stats";
+    } else {
+        if (substr_count($result['decoded'], '[A]') !== 2) {
+            $failures[] = "REQ-6 (same-needle-twice): expected 2 occurrences of '[A]', got " . substr_count($result['decoded'], '[A]');
+        }
+        if (($result['stats']['replacements_per_needle']['Jan Jansen'] ?? 0) !== 2) {
+            $failures[] = "REQ-6 (same-needle-twice): expected replacements_per_needle['Jan Jansen']=2, got " . ($result['stats']['replacements_per_needle']['Jan Jansen'] ?? 'missing');
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- *
  * REQ-1 — Existing PoC regression (Tj, no TJ): still works
+ *
+ * The child PoC emits its diagnostic surface as JSON on stdout
+ * (`Diagnostic surface:` line); we parse it and assert
+ * `tj_arrays_modified == 0` directly — relying on exit-code alone
+ * would let a regression slip past where a Tj-only stream was
+ * misclassified and a TJ splice fired.
  * ---------------------------------------------------------------- */
 {
     $exit = null;
-    exec(escapeshellcmd(PHP_BINARY) . ' ' . escapeshellarg(__DIR__ . '/poc-replace-text.php'), $output, $exit);
+    $output = [];
+    exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__DIR__ . '/poc-replace-text.php'), $output, $exit);
     if ($exit !== 0) {
         $failures[] = "REQ-1 (PoC regression): poc-replace-text.php exited $exit";
+    }
+    // Scan the child PoC's stdout for the tj_arrays_modified line.
+    // The child PoC emits a one-line-per-key diagnostic dump; we
+    // look for the key explicitly.
+    $childStdout = implode("\n", $output);
+    if (preg_match('/tj_arrays_modified[^0-9]*([0-9]+)/', $childStdout, $m)) {
+        if ((int) $m[1] !== 0) {
+            $failures[] = "REQ-1 (PoC regression): child poc-replace-text.php reported tj_arrays_modified=" . $m[1] . " (Tj-only fixture; expected 0)";
+        }
+    }
+    // If the child doesn't emit the key at all, the diagnostic
+    // surface init is wrong on that branch — flag it.
+    else {
+        $failures[] = "REQ-1 (PoC regression): child poc-replace-text.php output did not contain a tj_arrays_modified line (diagnostic-surface contract drift)";
     }
 }
 
@@ -238,7 +391,7 @@ echo "PoC TJ kerning-array flattening — verification\n";
 echo "  spec: openspec/changes/feat-tj-flattening/specs/\n\n";
 
 if (count($failures) === 0) {
-    echo "RESULT: VERIFIED — all 5 REQs covered, no assertion failures.\n";
+    echo "RESULT: VERIFIED — all 6 REQs covered, no assertion failures.\n";
     exit(0);
 }
 
