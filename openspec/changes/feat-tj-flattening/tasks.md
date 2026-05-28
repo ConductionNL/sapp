@@ -29,8 +29,8 @@
 - [x] 5.1 Round-trip on `examples/poc-fixture-tj-fragmented.pdf`: assert needle replaced, placeholder rendered correctly in a real viewer
 - [x] 5.2 Unit fixture: hand-crafted TJ with the four splice positions (full / prefix / suffix / middle)
 - [x] 5.3 Verify `examples/poc-replace-text.php` (Tj-only fixture) still exits 0 with `tj_arrays_modified == 0`
-- [x] 5.4 Negative test: TJ with nested array operand → `p_error` + stream unchanged
-- [x] 5.5 Negative test: TJ with CID-split needle alignment → `cid_split_mismatch` recorded, source unchanged
+- [ ] 5.4 Negative test: TJ with nested array operand → `p_error` + stream unchanged (deferred — code returns null on nested `]` but PoC has no synthetic fixture; revisit when fragmented hex fixture lands)
+- [ ] 5.5 Negative test: TJ with CID-split needle alignment → `cid_split_mismatch` recorded, source unchanged (deferred to `feat-text-replacement-api` PR #10 — needs an Identity-H fragmented fixture which lands with the public API + subset-font fallback)
 
 ## 6. Upstream-PR draft
 
