@@ -50,3 +50,8 @@ The encoder MUST emit the EOD marker (`\x80`) at the end of every output stream.
 ## Open Questions
 
 - **OQ1**: Should the encoder emit an empty stream for empty input, or a single EOD byte `\x80`? **Provisional**: single EOD byte. Matches the convention used by other RLE codecs and makes the encoder's output non-empty even for trivial input (easier round-trip testing).
+
+## Migration Plan
+
+Strictly additive change. No migration required for consumers — string-form callers (and unaware-of-this-change callers) observe byte-for-byte identical behaviour after merge. Rollback path is a clean revert of the commit.
+

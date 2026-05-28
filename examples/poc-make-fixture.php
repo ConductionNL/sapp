@@ -19,12 +19,14 @@
  * Usage:
  *   php examples/poc-make-fixture.php
  *
+ * Compatibility: targets PHP 7.4+. Avoids named arguments (8.0+) and
+ * other 8.x-only syntax so the fixture remains regeneratable on the
+ * project's declared minimum-supported PHP version.
+ *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 
 declare(strict_types=1);
-
-namespace ddn\sapp\examples\poc;
 
 /**
  * Build the page content stream that places the needle text on the page.
@@ -35,13 +37,13 @@ namespace ddn\sapp\examples\poc;
  *
  * @return string The uncompressed content-stream bytes.
  */
-function buildContentStream(): string
+function poc_build_content_stream(): string
 {
     $body = "Aanvraag van Jan Jansen voor het loket.";
     return "BT\n/F1 12 Tf\n72 720 Td\n("
         . $body
         . ") Tj\nET\n";
-}//end buildContentStream()
+}
 
 
 /**
@@ -53,40 +55,48 @@ function buildContentStream(): string
  *
  * @return string
  */
-function obj(int $oid, string $body): string
+function poc_obj(int $oid, string $body): string
 {
     return $oid . " 0 obj\n" . $body . "\nendobj\n";
-}//end obj()
+}
 
 
-$contentStream    = buildContentStream();
-$compressedStream = (string) gzcompress($contentStream);
+$contentStream = poc_build_content_stream();
+
+// Pin the deflate level to 6 so the fixture is byte-identical across
+// PHP/zlib versions (zlib's `Z_DEFAULT_COMPRESSION` is -1 which maps
+// to different defaults depending on the linked zlib build).
+$compressedStream = gzcompress($contentStream, 6);
+if ($compressedStream === false) {
+    fwrite(STDERR, "FATAL: gzcompress failed on the content stream\n");
+    exit(1);
+}
 
 // Object table — PDF 1.4 minimal viable shape:
 //   1 /Catalog → 2 /Pages → 3 /Page → 4 /Contents stream
 //   5 /Font (Helvetica, base font — no descriptor, no widths needed
 //     for a standard base font in PDF readers).
-$obj1 = obj(oid: 1, body: "<<\n  /Type /Catalog\n  /Pages 2 0 R\n>>");
+$obj1 = poc_obj(1, "<<\n  /Type /Catalog\n  /Pages 2 0 R\n>>");
 
-$obj2 = obj(oid: 2, body: "<<\n  /Type /Pages\n  /Kids [ 3 0 R ]\n  /Count 1\n>>");
+$obj2 = poc_obj(2, "<<\n  /Type /Pages\n  /Kids [ 3 0 R ]\n  /Count 1\n>>");
 
-$obj3 = obj(
-    oid: 3,
-    body: "<<\n  /Type /Page\n  /Parent 2 0 R\n"
-        . "  /MediaBox [ 0 0 612 792 ]\n"
-        . "  /Resources <<\n    /Font << /F1 5 0 R >>\n    /ProcSet [ /PDF /Text ]\n  >>\n"
-        . "  /Contents 4 0 R\n>>"
+$obj3 = poc_obj(
+    3,
+    "<<\n  /Type /Page\n  /Parent 2 0 R\n"
+    . "  /MediaBox [ 0 0 612 792 ]\n"
+    . "  /Resources <<\n    /Font << /F1 5 0 R >>\n    /ProcSet [ /PDF /Text ]\n  >>\n"
+    . "  /Contents 4 0 R\n>>"
 );
 
-$obj4 = obj(
-    oid: 4,
-    body: "<<\n  /Length " . strlen($compressedStream) . "\n  /Filter /FlateDecode\n>>\n"
-        . "stream\n" . $compressedStream . "\nendstream"
+$obj4 = poc_obj(
+    4,
+    "<<\n  /Length " . strlen($compressedStream) . "\n  /Filter /FlateDecode\n>>\n"
+    . "stream\n" . $compressedStream . "\nendstream"
 );
 
-$obj5 = obj(
-    oid: 5,
-    body: "<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica\n  /Encoding /WinAnsiEncoding\n>>"
+$obj5 = poc_obj(
+    5,
+    "<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica\n  /Encoding /WinAnsiEncoding\n>>"
 );
 
 // Assemble. Track byte offsets for the xref table.
