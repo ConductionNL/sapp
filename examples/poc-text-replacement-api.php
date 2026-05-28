@@ -35,7 +35,7 @@ function assertHasKey(array $stats, string $key, array &$failures, string $conte
 {
     $pdf = file_get_contents(__DIR__ . '/poc-fixture.pdf');
     $doc = PDFDoc::from_string($pdf);
-    $stats = $doc->replaceTextInDocument([
+    $stats = $doc->replace_text_in_document([
         '' => '[empty needle]',                       // empty needle → reject
         'foo' => "control\x01char",                    // control char → reject
         'bar' => 'has(paren)',                         // escape-significant → reject
@@ -74,7 +74,7 @@ function assertHasKey(array $stats, string $key, array &$failures, string $conte
 {
     $pdf = file_get_contents(__DIR__ . '/poc-fixture.pdf');
     $doc = PDFDoc::from_string($pdf);
-    $stats = $doc->replaceTextInDocument(['Jan Jansen' => '[PERSON: 7]']);
+    $stats = $doc->replace_text_in_document(['Jan Jansen' => '[PERSON: 7]']);
 
     $expectedKeys = [
         'streams_scanned',
@@ -113,8 +113,8 @@ function assertHasKey(array $stats, string $key, array &$failures, string $conte
     $pdf = file_get_contents(__DIR__ . '/poc-fixture.pdf');
     $doc = PDFDoc::from_string($pdf);
 
-    $first = $doc->replaceTextInDocument(['Jan Jansen' => '[PERSON: 7]']);
-    $second = $doc->replaceTextInDocument(['Jan Jansen' => '[PERSON: 7]']);
+    $first = $doc->replace_text_in_document(['Jan Jansen' => '[PERSON: 7]']);
+    $second = $doc->replace_text_in_document(['Jan Jansen' => '[PERSON: 7]']);
 
     if (($first['replacements_per_needle']['Jan Jansen'] ?? 0) !== 1) {
         $failures[] = "REQ-3 (first call): expected 1 replacement";
@@ -152,7 +152,7 @@ function assertHasKey(array $stats, string $key, array &$failures, string $conte
 {
     $pdf = file_get_contents(__DIR__ . '/poc-fixture.pdf');
     $doc = PDFDoc::from_string($pdf);
-    $stats = $doc->replaceTextInDocument(['Jan Jansen' => '[PERSON: 7]']);
+    $stats = $doc->replace_text_in_document(['Jan Jansen' => '[PERSON: 7]']);
     if (($stats['subset_font_fallbacks_used'] ?? null) !== 0) {
         $failures[] = "REQ-4 (fallback unused on WinAnsi): expected 0, got " . ($stats['subset_font_fallbacks_used'] ?? 'missing');
     }

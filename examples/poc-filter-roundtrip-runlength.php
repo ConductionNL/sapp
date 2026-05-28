@@ -101,6 +101,29 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
     if ($encoded !== "\x80") {
         $failures[] = "REQ-2 (empty): expected single \\x80 byte, got " . bin2hex((string) $encoded);
     }
+
+    // 128-byte boundary: exactly one max-length repeat block followed by EOD.
+    // PDF 1.7 §7.4.5 caps repeat blocks at 128 bytes (length byte 0x81 = 257-129).
+    $payload = str_repeat('A', 128);
+    $encoded = invokeProtectedStatic('RunLengthEncode', [$payload, null]);
+    if ($encoded !== "\x81A\x80") {
+        $failures[] = "REQ-2 (128-byte repeat boundary): expected \\x81A\\x80, got " . bin2hex((string) $encoded);
+    }
+    $decoded = invokeProtectedStatic('RunLengthDecode', [$encoded, null]);
+    if ($decoded !== $payload) {
+        $failures[] = "REQ-2 (128-byte repeat round-trip): mismatch on max-block boundary";
+    }
+
+    // 256-byte boundary: two back-to-back max repeat blocks + EOD.
+    $payload = str_repeat('B', 256);
+    $encoded = invokeProtectedStatic('RunLengthEncode', [$payload, null]);
+    if ($encoded !== "\x81B\x81B\x80") {
+        $failures[] = "REQ-2 (256-byte repeat boundary): expected \\x81B\\x81B\\x80, got " . bin2hex((string) $encoded);
+    }
+    $decoded = invokeProtectedStatic('RunLengthDecode', [$encoded, null]);
+    if ($decoded !== $payload) {
+        $failures[] = "REQ-2 (256-byte repeat round-trip): mismatch on double-max-block boundary";
+    }
 }
 
 /* ---------------------------------------------------------------- *
@@ -121,7 +144,7 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
 }
 
 /* ---------------------------------------------------------------- *
- * REQ-4 — truncation fail-safe
+ * REQ-4 — truncation fail-safe (returns false per dispatcher contract)
  * ---------------------------------------------------------------- */
 {
     // Truncated literal: length byte says "copy 6 literals" but only 3 follow.
@@ -129,8 +152,8 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
     ob_start();
     $decoded = invokeProtectedStatic('RunLengthDecode', [$truncated, null]);
     ob_end_clean();
-    if ($decoded !== $truncated) {
-        $failures[] = "REQ-4 (truncated literal): expected raw input passthrough, got " . bin2hex((string) $decoded);
+    if ($decoded !== false) {
+        $failures[] = "REQ-4 (truncated literal): expected false on truncation, got " . var_export($decoded, true);
     }
 
     // Truncated repeat: length byte says "repeat 3 times" but no byte follows.
@@ -138,8 +161,8 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
     ob_start();
     $decoded = invokeProtectedStatic('RunLengthDecode', [$truncated, null]);
     ob_end_clean();
-    if ($decoded !== $truncated) {
-        $failures[] = "REQ-4 (truncated repeat): expected raw input passthrough, got " . bin2hex((string) $decoded);
+    if ($decoded !== false) {
+        $failures[] = "REQ-4 (truncated repeat): expected false on truncation, got " . var_export($decoded, true);
     }
 
     // Missing EOD entirely.
@@ -147,8 +170,31 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
     ob_start();
     $decoded = invokeProtectedStatic('RunLengthDecode', [$missingEod, null]);
     ob_end_clean();
-    if ($decoded !== $missingEod) {
-        $failures[] = "REQ-4 (missing EOD): expected raw input passthrough, got " . bin2hex((string) $decoded);
+    if ($decoded !== false) {
+        $failures[] = "REQ-4 (missing EOD): expected false on missing EOD, got " . var_export($decoded, true);
+    }
+}
+
+/* ---------------------------------------------------------------- *
+ * REQ-4 — chain-failure propagation: when an outer RunLengthDecode
+ * layer is truncated, the chain dispatcher MUST short-circuit and
+ * return false rather than feeding partial output to the next filter.
+ * ---------------------------------------------------------------- */
+{
+    $filterList = new PDFValueList();
+    $filterList->push(new PDFValueType('RunLengthDecode'));
+    $filterList->push(new PDFValueType('FlateDecode'));
+
+    // Raw stream is a truncated RLE block (no EOD) — outer RunLength
+    // arm MUST fail before the inner FlateDecode arm ever runs.
+    $obj = buildObj($filterList, "\x02ABC");
+
+    ob_start();
+    $decoded = $obj->get_stream(false);
+    ob_end_clean();
+
+    if ($decoded !== false) {
+        $failures[] = "REQ-4 (chain failure propagation): get_stream did not return false on outer-layer RunLength failure (got " . var_export($decoded, true) . ")";
     }
 }
 
@@ -187,6 +233,15 @@ function buildObj($filterValue, string $rawStream = ''): PDFObject {
     $obj = buildObj($filterList);
     $plaintext = "BT (Chained RunLength outer + Flate inner) Tj ET";
     $obj->set_stream($plaintext, false);
+
+    // Structural assertion: the encoded stream's last byte MUST be the
+    // outer-layer EOD marker `\x80` (RunLength). Mirrors the single-
+    // filter case above and guards against a regression where the
+    // dispatcher silently bypasses the outer encoder.
+    $encoded = $obj->get_stream(true);
+    if (substr($encoded, -1) !== "\x80") {
+        $failures[] = "REQ-5 (chain RunLength+Flate encoded): outer EOD missing (last byte not 0x80)";
+    }
 
     $decoded = $obj->get_stream(false);
     if ($decoded !== $plaintext) {

@@ -4,7 +4,7 @@
 
 For text-space matching purposes the kern values are irrelevant — they affect rendering position, not the text the user reads. Word/Acrobat split text into many `TJ` fragments for sub-pixel kerning; a needle like "Jan Jansen" is typically emitted as something like `[(J) 2 (a) -1 (n) 3 ( ) -2 (J) 1 (a) -1 (n) 2 (s) 1 (e) -1 (n)] TJ`.
 
-The matching layer from PR `#06` already handles `Tj`. We extend the tokeniser to recognise the `TJ` array shape, expose its fragments to the matcher as individual text-showing operands, then splice the array on match.
+The matching layer from upstream-PR #06 already handles `Tj`. We extend the tokeniser to recognise the `TJ` array shape, expose its fragments to the matcher as individual text-showing operands, then splice the array on match.
 
 ## Goals / Non-Goals
 
@@ -40,11 +40,11 @@ Kerning numbers OUTSIDE the match span are preserved exactly. Kerning numbers IN
 
 ### D3 — Cross-`Tf` matches inside a single TJ are rare; same start-font rule applies
 
-A `TJ` operator is always emitted under a single `Tf`-set font scope (the operator doesn't internally switch fonts). So the cross-font matching concern from PR `#06` doesn't apply inside a TJ. We still emit the placeholder via the active font's forward map.
+A `TJ` operator is always emitted under a single `Tf`-set font scope (the operator doesn't internally switch fonts). So the cross-font matching concern from upstream-PR #06 doesn't apply inside a TJ. We still emit the placeholder via the active font's forward map.
 
 ### D4 — Fragment-boundary alignment with CID interiors
 
-The CID-interior-split rule from PR `#06` extends naturally: a match's start or end MUST align with a CID boundary inside the fragment it lands on. The fragment-level boundary itself is always CID-aligned (TJ fragments are whole-character sequences).
+The CID-interior-split rule from upstream-PR #06 extends naturally: a match's start or end MUST align with a CID boundary inside the fragment it lands on. The fragment-level boundary itself is always CID-aligned (TJ fragments are whole-character sequences).
 
 ### D5 — Hex-string fragments treated identically to literal-string fragments
 
@@ -63,3 +63,8 @@ The CID-interior-split rule from PR `#06` extends naturally: a match's start or 
 - **OQ1**: Should we collapse adjacent surviving `TJ` operators after splicing (e.g. when a match leaves two single-fragment `TJ` operators side by side)? **Provisional**: no. Acrobat handles consecutive `TJ` operators correctly; collapsing them would add complexity without observable benefit.
 
 - **OQ2**: Some PDFs emit `TJ` with array elements that are themselves arrays (deeply unusual but spec-legal per §9.4.3 ¶2 — "Each element ... shall be either a string or a number"). Reject or tolerate? **Provisional**: reject (per spec). Emit `p_error` if the tokeniser sees nested arrays.
+
+## Migration Plan
+
+Strictly additive change. No migration required for consumers — string-form callers (and unaware-of-this-change callers) observe byte-for-byte identical behaviour after merge. Rollback path is a clean revert of the commit.
+

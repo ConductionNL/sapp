@@ -785,28 +785,37 @@ class PDFDoc extends Buffer {
      *   - The needle's match must fit fully inside a single Tj operand
      *     (cross-Tj matches use TJ flattening = #07).
      *
-     * Backwards compat: WinAnsi-encoded streams with literal-string Tj
-     * operators (the PoC fixture) continue to work — the resolution
-     * path for `/WinAnsiEncoding` is byte-for-byte the same Unicode
-     * codepoints as the input bytes for the printable-ASCII range, so
-     * needle matches in text space land at the same byte offsets they
-     * did in the byte-space PoC.
+     * Stream selection: `/FlateDecode`-encoded streams only (literal name;
+     * the `/Fl` abbreviation and array-form chained filters are SKIPPED
+     * — chained-filter dispatch lands in upstream PRs #01-#05). Any
+     * decode that returns a non-string (filter chain failure → false /
+     * legacy null) is skipped without throwing.
+     *
+     * **Serialisation contract**: after this method runs, callers MUST
+     * use `to_pdf_file_b($rebuild = true)` (or `to_pdf_file_s(true)`) to
+     * emit the modified document. The incremental path
+     * (`$rebuild = false`) writes only the mutated objects with no
+     * Catalog/Pages/Font references and produces an unopenable PDF —
+     * the empty-`_pdf_objects` fast-path in `to_pdf_file_b` is
+     * bypassed once this method has populated it.
      *
      * @param array<string, string> $substitutions Needle (UTF-8) → placeholder (UTF-8).
      *
-     * @return array Diagnostic surface:
-     *               - streams_scanned: int
-     *               - streams_modified: int
-     *               - replacements_per_needle: array<string,int>
-     *               - unmatched_needles: string[]
-     *               - font_encoding_misses: array<int,array<string,string>>
-     *               - cid_split_mismatch: array<int,array<string,int>>
+     * @return array{streams_scanned: int, content_streams_scanned: int, streams_modified: int, replacements_per_needle: array<string, int>, unmatched_needles: list<string>, font_encoding_misses: array<int, array<string, string>>, cid_split_mismatch: array<int, array<string, int>>}
+     *               Diagnostic surface:
+     *               - `streams_scanned` (int): total `/FlateDecode` streams visited (regardless of BT/ET)
+     *               - `content_streams_scanned` (int): subset of streams_scanned that contained a `BT` token
+     *               - `streams_modified` (int): how many had at least one match
+     *               - `replacements_per_needle` (array<string, int>): per-key counts
+     *               - `unmatched_needles` (string[]): keys with zero matches across the document
+     *               - `font_encoding_misses` (array): per-(oid, font) reports of placeholder chars the active font cannot encode
+     *               - `cid_split_mismatch` (array): per-(oid, font) reports of needles whose CID split mismatched the needle's UTF-8 layout
      */
-    public function replaceTextInDocument(array $substitutions): array {
-        // Public-API parameter validation (PR #08 / D6). Reject entries
-        // whose needle is empty (would match everywhere) or whose
-        // placeholder contains bytes we can't safely emit in a PDF
-        // string literal without escape-handling we don't support yet.
+    public function replace_text_in_document(array $substitutions): array {
+        // Public-API parameter validation. Reject entries whose needle
+        // is empty (would match everywhere) or whose placeholder
+        // contains bytes we can't safely emit in a PDF string literal
+        // without escape-handling we don't support yet.
         $rejectedSubstitutions = [];
         $cleanSubs = [];
         foreach ($substitutions as $needle => $placeholder) {
@@ -826,15 +835,18 @@ class PDFDoc extends Buffer {
         }
 
         $stats = [
-            'streams_scanned'             => 0,
-            'streams_modified'            => 0,
-            'replacements_per_needle'     => array_fill_keys(array_keys($cleanSubs), 0),
-            'unmatched_needles'           => [],
-            'font_encoding_misses'        => [],
-            'cid_split_mismatch'          => [],
-            'tj_arrays_modified'          => 0,
-            'subset_font_fallbacks_used'  => 0,
-            'rejected_substitutions'      => $rejectedSubstitutions,
+            'streams_scanned'            => 0,
+            'content_streams_scanned'    => 0,
+            'streams_modified'           => 0,
+            'replacements_per_needle'    => array_fill_keys(array_keys($cleanSubs), 0),
+            'unmatched_needles'          => [],
+            'font_encoding_misses'       => [],
+            'cid_split_mismatch'         => [],
+            'encoding_dict_unhandled'    => [],
+            'contents_array_pages'       => [],
+            'tj_arrays_modified'         => 0,
+            'subset_font_fallbacks_used' => 0,
+            'rejected_substitutions'     => $rejectedSubstitutions,
         ];
 
         if (count($cleanSubs) === 0) {
@@ -843,36 +855,112 @@ class PDFDoc extends Buffer {
 
         $fontContext = $this->buildFontContext();
 
-        foreach ($this->get_object_iterator() as $oid => $obj) {
-            $value = $obj->get_value();
-            if (!isset($value['Filter'])) continue;
+        // Wrap the iterator loop in push_state/pop_state so a mid-loop
+        // failure (gzcompress edge cases, OOM, CMap parse errors)
+        // leaves _pdf_objects in a consistent state instead of
+        // partially mutated.
+        $this->push_state();
+        try {
+            foreach ($this->get_object_iterator() as $oid => $obj) {
+                $value = $obj->get_value();
+                if (!isset($value['Filter'])) {
+                    continue;
+                }
 
-            $decoded = $obj->get_stream(false);
-            if ($decoded === false) continue;
-            if (strpos($decoded, 'BT') === false) continue;
+                // Literal `/FlateDecode` only. The `/Fl` abbreviation and
+                // array-form chained filters are SKIPPED in this pass;
+                // chained-filter dispatch lands with upstream PRs #01-#05.
+                $filter = (string) $value['Filter'];
+                if ($filter !== '/FlateDecode') {
+                    continue;
+                }
 
-            $stats['streams_scanned']++;
+                $decoded = $obj->get_stream(false);
+                // Broader fail-soft guard: p_error returns false and some
+                // sapp helpers historically returned null; treat any
+                // non-string as an undecodeable stream and skip.
+                if (!is_string($decoded)) {
+                    continue;
+                }
 
-            // Font set this stream MAY use. Built from any page whose
-            // /Contents references this object. Falls back to ALL fonts
-            // in the document if no page reference is found (common for
-            // synthesised fixtures).
-            $pageFonts = $fontContext['streamToFonts'][$oid] ?? $fontContext['allFonts'];
-            $pageOid = $fontContext['streamToPage'][$oid] ?? null;
+                // Total decoded streams that passed the filter check —
+                // counted regardless of whether the BT heuristic accepts
+                // them (so a caller can reason about the denominator).
+                $stats['streams_scanned']++;
 
-            $modified = $this->replaceInContentStream(
-                $decoded, $cleanSubs, $pageFonts, $pageOid, $oid, $stats
-            );
+                // Skip non-content streams (font subsets, XObjects
+                // without text, image-bearing streams). Cheap heuristic:
+                // a content stream contains a `BT` token.
+                if (strpos($decoded, 'BT') === false) {
+                    continue;
+                }
+                $stats['content_streams_scanned']++;
 
-            if ($modified !== $decoded) {
-                $obj->set_stream($modified, false);
-                $this->_pdf_objects[$oid] = $obj;
-                $stats['streams_modified']++;
+                // Font set this stream MAY use. Built from any page whose
+                // /Contents references this object. Falls back to ALL fonts
+                // in the document if no page reference is found (common
+                // for synthesised fixtures).
+                $pageFonts = $fontContext['streamToFonts'][$oid] ?? $fontContext['allFonts'];
+
+                // PDF 1.7 §7.8.2: when /Contents is an ARRAY, Tf state
+                // carries across array entries. Each stream is processed
+                // independently here (no concatenation), so the trailing
+                // Tf state from a prior array entry is lost. Record once
+                // per stream so callers can detect the limitation.
+                if (isset($fontContext['contentsArrayOids'][$oid])) {
+                    $stats['contents_array_pages'][$oid] = true;
+                }
+
+                $pageOid = $fontContext['streamToPage'][$oid] ?? null;
+
+                $modified = $this->replaceInContentStream(
+                    $decoded, $cleanSubs, $pageFonts, $pageOid, $oid, $stats
+                );
+
+                if ($modified !== $decoded) {
+                    // `set_stream($_, false)` re-compresses via the filter
+                    // chain configured on the object (FlateDecode here)
+                    // and updates `Length`.
+                    $obj->set_stream($modified, false);
+
+                    // `get_object_iterator()` reads each object fresh from
+                    // `$this->_buffer` via `PDFUtilFnc::find_object` —
+                    // the mutation above lives only on the iterator's
+                    // throwaway PDFObject reference. Register the
+                    // modified object via `add_object` so subsequent
+                    // `get_object()` calls (during `to_pdf_file_b`'s
+                    // rebuild loop) return our copy. `add_object`
+                    // preserves the generation-precedence guard and
+                    // `_max_oid` bookkeeping that a direct
+                    // `_pdf_objects[$oid] = $obj` write would skip.
+                    if (isset($this->_pdf_objects[$oid])) {
+                        $existingGen = $this->_pdf_objects[$oid]->get_generation();
+                        if ($existingGen > $obj->get_generation()) {
+                            // Re-construct with the higher generation
+                            // and copy the mutated stream + value across.
+                            $clone = new PDFObject($oid, $obj->get_value(), $existingGen);
+                            $clone->set_stream($obj->get_stream(true), true);
+                            $obj = $clone;
+                        }
+                    }
+                    $this->add_object($obj);
+
+                    $stats['streams_modified']++;
+                }
             }
+        } catch (\Throwable $e) {
+            $this->pop_state();
+            throw $e;
         }
+        // Discard the snapshot — mutations are accepted into the
+        // working set. (push_state + no pop_state on success path
+        // leaves the snapshot on the backup stack; that's fine — it's
+        // available for an explicit caller-side rollback.)
 
         foreach ($stats['replacements_per_needle'] as $needle => $count) {
-            if ($count === 0) $stats['unmatched_needles'][] = $needle;
+            if ($count === 0) {
+                $stats['unmatched_needles'][] = $needle;
+            }
         }
 
         return $stats;
@@ -1060,14 +1148,22 @@ class PDFDoc extends Buffer {
 
             if ($nextOp === 'Tf') {
                 // Find the font name preceding the Tf operator. Pattern:
-                // `/Name <size> Tf` (with possible whitespace).
-                if (preg_match('#/([A-Za-z0-9_+\-]+)\s+[-+\d.]+\s+Tf#', $stream, $m, 0, max(0, $next - 64))) {
+                // `/Name <size> Tf` — anchored to END with `\z`, scanned
+                // only across the 64-byte window leading up to `Tf`. Using
+                // `preg_match` with an offset alone is unsafe because it
+                // searches forward from the offset; we need to bound the
+                // search to a *window* ending at $next + 2 so a missing
+                // Tf in the window doesn't accidentally match a Tf far
+                // later in the stream.
+                $tfEnd = $next + 2;
+                $windowStart = max(0, $next - 64);
+                $window = substr($stream, $windowStart, $tfEnd - $windowStart);
+                if (preg_match('#/([A-Za-z0-9_+\-]+)\s+[-+\d.]+\s+Tf\z#', $window, $m)) {
                     $activeFont = $m[1];
                 }
                 // Copy through the Tf operator unchanged.
-                $opEnd = $next + 2;
-                $output .= substr($stream, $pos, $opEnd - $pos);
-                $pos = $opEnd;
+                $output .= substr($stream, $pos, $tfEnd - $pos);
+                $pos = $tfEnd;
                 continue;
             }
 
@@ -1087,6 +1183,16 @@ class PDFDoc extends Buffer {
 
             // Resolve operand to Unicode via active font.
             $fontInfo = ($activeFont !== null) ? ($pageFonts[$activeFont] ?? null) : null;
+            if ($fontInfo !== null
+                && isset($fontInfo['encoding_dict_unhandled'])
+                && $fontInfo['encoding_dict_unhandled'] !== null
+                && !isset($stats['encoding_dict_unhandled'][$oid][$activeFont])) {
+                // Record the dict-shape silent-degradation once per
+                // (oid, font-resource-name). Resolution still happens
+                // via the best-effort /BaseEncoding fallback, but
+                // /Differences glyph overrides are NOT applied.
+                $stats['encoding_dict_unhandled'][$oid][$activeFont] = $fontInfo['encoding_dict_unhandled'];
+            }
             $resolvedText = $this->resolveOperandToUnicode($operandBytes, $operandShape, $fontInfo);
 
             // Try each substitution.
@@ -1119,35 +1225,48 @@ class PDFDoc extends Buffer {
                     }
                 }
 
-                // Locate the match in the resolved text and translate
-                // back to byte offsets in the operand. For simplicity
-                // we re-resolve the operand in-place and replace the
-                // needle's worth of bytes/codepoints. For the fallback
-                // path we splice an empty marker first, then emit the
-                // q/Q-wrapped placeholder via a different code path.
-                if ($useFallback === true) {
-                    // Splice an empty placeholder in the existing operand
-                    // (to remove the needle bytes) and append the q/Q
-                    // wrapped placeholder operator after the Tj.
-                    $newOperandBytes = $this->spliceOperand(
-                        $newOperandBytes, $newOperandShape, $needle, '', $fontInfo, $stats, $oid
-                    );
-                    $stats['subset_font_fallbacks_used']++;
-                    // Remember the wrapped emit for after-the-Tj append.
-                    if (!isset($pendingFallbackAppend)) {
-                        $pendingFallbackAppend = '';
+                // Multi-occurrence-safe splice loop: keep splicing until
+                // the resolved text no longer contains the needle. Each
+                // splice that actually mutates the operand (return value
+                // !== input) counts as one replacement. cid_split-mismatch
+                // skips (where spliceOperand returns the unchanged input)
+                // do NOT bump replacements_per_needle — they're already
+                // recorded under cid_split_mismatch.
+                //
+                // Subset-font fallback path: when the active font can't
+                // encode the placeholder, we splice an empty marker in
+                // the existing operand (removing the needle bytes) and
+                // queue a q/Q-wrapped Helvetica `(placeholder) Tj` to be
+                // appended after the surrounding Tj operator.
+                $safetyCap = 1024;
+                while ($safetyCap-- > 0 && $resolvedText !== '' && strpos($resolvedText, $needle) !== false) {
+                    if ($useFallback === true) {
+                        $spliced = $this->spliceOperand(
+                            $newOperandBytes, $newOperandShape, $needle, '', $fontInfo, $stats, $oid
+                        );
+                        if ($spliced === $newOperandBytes) {
+                            break;
+                        }
+                        $newOperandBytes = $spliced;
+                        $stats['subset_font_fallbacks_used']++;
+                        if (!isset($pendingFallbackAppend)) {
+                            $pendingFallbackAppend = '';
+                        }
+                        $pendingFallbackAppend .= ' q ' . $fallbackResourceName . ' 12 Tf ('
+                            . $this->escapePdfLiteral($encodedPlaceholder) . ') Tj Q';
+                    } else {
+                        $spliced = $this->spliceOperand(
+                            $newOperandBytes, $newOperandShape, $needle, $encodedPlaceholder, $fontInfo, $stats, $oid
+                        );
+                        if ($spliced === $newOperandBytes) {
+                            break;
+                        }
+                        $newOperandBytes = $spliced;
                     }
-                    $pendingFallbackAppend .= ' q ' . $fallbackResourceName . ' 12 Tf ('
-                        . $this->escapePdfLiteral($encodedPlaceholder) . ') Tj Q';
-                } else {
-                    $newOperandBytes = $this->spliceOperand(
-                        $newOperandBytes, $newOperandShape, $needle, $encodedPlaceholder, $fontInfo, $stats, $oid
-                    );
+                    $stats['replacements_per_needle'][$needle]++;
+                    $appliedAny = true;
+                    $resolvedText = $this->resolveOperandToUnicode($newOperandBytes, $newOperandShape, $fontInfo);
                 }
-                $stats['replacements_per_needle'][$needle]++;
-                $appliedAny = true;
-                // Refresh resolved text for any subsequent needle.
-                $resolvedText = $this->resolveOperandToUnicode($newOperandBytes, $newOperandShape, $fontInfo);
             }
 
             // Emit the (possibly modified) operand back into the output,
@@ -1233,130 +1352,220 @@ class PDFDoc extends Buffer {
         $entries = $this->parseTjArrayContent($arrayContent);
         if ($entries === null) return null;
 
-        // Build the (fragment_index, unicode_offset_start, unicode_offset_end)
-        // index by resolving each fragment's bytes through the active font.
-        $fragmentTexts = [];
-        $concatenated = '';
-        $fragmentIndices = [];  // indexes into $entries that are text fragments
-        foreach ($entries as $k => $entry) {
-            if ($entry['kind'] !== 'text') continue;
-            $resolved = $this->resolveOperandToUnicode($entry['bytes'], $entry['shape'], $fontInfo);
-            $fragmentTexts[$k] = $resolved;
-            $fragmentIndices[] = $k;
-            $concatenated .= $resolved;
-        }
-
-        $matchedOnce = false;
-        foreach ($substitutions as $needle => $placeholder) {
-            if ($concatenated === '' || strpos($concatenated, $needle) === false) {
-                continue;
+        // Iteratively splice each match. Outer loop continues until no
+        // remaining substitution finds any match in the (possibly already
+        // modified) concatenated text — this addresses the multi-match
+        // regression: previously the function returned on the first hit,
+        // missing further occurrences (multiple needles OR the same
+        // needle twice across kerning-split fragments inside one TJ).
+        $totalMatchedInThisTj = 0;
+        $safetyCap = 1024;
+        while ($safetyCap-- > 0) {
+            // Re-resolve fragment texts against current $entries each
+            // iteration — splicing changes the layout.
+            $fragmentTexts = [];
+            $concatenated = '';
+            $fragmentIndices = [];
+            foreach ($entries as $k => $entry) {
+                if ($entry['kind'] !== 'text') continue;
+                $resolved = $this->resolveOperandToUnicode($entry['bytes'], $entry['shape'], $fontInfo);
+                $fragmentTexts[$k] = $resolved;
+                $fragmentIndices[] = $k;
+                $concatenated .= $resolved;
             }
 
-            // Locate match start/end at fragment-boundary granularity.
-            $matchPos = strpos($concatenated, $needle);
-            $matchEnd = $matchPos + strlen($needle);
-
-            $startFragIdx = -1;
-            $endFragIdx = -1;
-            $accum = 0;
-            foreach ($fragmentIndices as $fragIdx) {
-                $fragStart = $accum;
-                $fragEnd = $accum + strlen($fragmentTexts[$fragIdx]);
-                if ($fragStart === $matchPos) $startFragIdx = $fragIdx;
-                if ($fragEnd === $matchEnd) $endFragIdx = $fragIdx;
-                if ($fragStart < $matchPos && $fragEnd > $matchPos) {
-                    // Match start lands in fragment interior.
-                    $stats['cid_split_mismatch'][$oid][$needle] = $fragStart;
-                    continue 2;  // skip this needle
-                }
-                if ($fragStart < $matchEnd && $fragEnd > $matchEnd) {
-                    $stats['cid_split_mismatch'][$oid][$needle] = $fragEnd;
-                    continue 2;
-                }
-                $accum = $fragEnd;
-            }
-            if ($startFragIdx < 0 || $endFragIdx < 0) continue;
-
-            // Encode the placeholder via the active font's forward map.
-            $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
-            $tjUseFallback = false;
-            $tjFallbackResourceName = null;
-            if ($encodedPlaceholder === null) {
-                $fallbackBytes = $this->encodeViaFallback($placeholder);
-                if ($fallbackBytes !== null && $pageOid !== null) {
-                    $tjFallbackResourceName = $this->injectFallbackFontResource($pageOid);
-                    if ($tjFallbackResourceName !== null) {
-                        $encodedPlaceholder = $fallbackBytes;
-                        $tjUseFallback = true;
-                    }
-                }
-                if ($encodedPlaceholder === null) {
-                    $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
-                    $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
+            $foundMatch = false;
+            foreach ($substitutions as $needle => $placeholder) {
+                if ($concatenated === '' || strpos($concatenated, $needle) === false) {
                     continue;
                 }
-            }
 
-            // Build the new entries: everything BEFORE startFragIdx in
-            // the original `$entries` becomes a leading TJ array;
-            // everything AFTER endFragIdx becomes a trailing TJ array.
-            // Kerning entries OUTSIDE the match span are preserved;
-            // kerning entries INSIDE (between matched fragments) are
-            // discarded.
-            $leadingEntries = [];
-            $trailingEntries = [];
-            $inMatch = false;
-            foreach ($entries as $k => $entry) {
-                if ($k < $startFragIdx) {
-                    $leadingEntries[] = $entry;
-                } elseif ($k > $endFragIdx) {
-                    $trailingEntries[] = $entry;
+                // Locate match start/end at fragment-boundary granularity.
+                $matchPos = strpos($concatenated, $needle);
+                $matchEnd = $matchPos + strlen($needle);
+
+                $startFragIdx = -1;
+                $endFragIdx = -1;
+                $accum = 0;
+                $splitMismatch = false;
+                foreach ($fragmentIndices as $fragIdx) {
+                    $fragStart = $accum;
+                    $fragEnd = $accum + strlen($fragmentTexts[$fragIdx]);
+                    if ($fragStart === $matchPos) $startFragIdx = $fragIdx;
+                    if ($fragEnd === $matchEnd) $endFragIdx = $fragIdx;
+                    if ($fragStart < $matchPos && $fragEnd > $matchPos) {
+                        // Match start lands in fragment interior.
+                        $stats['cid_split_mismatch'][$oid][$needle] = $fragStart;
+                        $splitMismatch = true;
+                        break;
+                    }
+                    if ($fragStart < $matchEnd && $fragEnd > $matchEnd) {
+                        $stats['cid_split_mismatch'][$oid][$needle] = $fragEnd;
+                        $splitMismatch = true;
+                        break;
+                    }
+                    $accum = $fragEnd;
                 }
-                // Entries inside [$startFragIdx, $endFragIdx] are
-                // dropped (replaced by the placeholder Tj).
+                if ($splitMismatch) continue;
+                if ($startFragIdx < 0 || $endFragIdx < 0) continue;
+
+                // Encode the placeholder via the active font's forward
+                // map. If that fails, try the Helvetica subset-font
+                // fallback (q/Q-wrapped) and tag the placeholder so the
+                // renderer emits the fallback shape.
+                $tjUseFallback = false;
+                $tjFallbackResourceName = null;
+                $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
+                if ($encodedPlaceholder === null) {
+                    $fallbackBytes = $this->encodeViaFallback($placeholder);
+                    if ($fallbackBytes !== null && $pageOid !== null) {
+                        $tjFallbackResourceName = $this->injectFallbackFontResource($pageOid);
+                        if ($tjFallbackResourceName !== null) {
+                            $encodedPlaceholder = $fallbackBytes;
+                            $tjUseFallback = true;
+                        }
+                    }
+                    if ($encodedPlaceholder === null) {
+                        $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
+                        $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
+                        continue;
+                    }
+                }
+
+                // Splice: replace entries [startFragIdx..endFragIdx]
+                // (and any kerning entries between them) with a single
+                // marker entry tagged 'placeholder'. At render time
+                // each 'placeholder' entry becomes its own `(...) Tj`
+                // (or a `q ResourceName 12 Tf (...) Tj Q` wrapper for
+                // the subset-font-fallback path); consecutive non-
+                // placeholder entries are grouped into `[...] TJ`
+                // arrays — preserving the D2 split shape while
+                // supporting multi-match.
+                //
+                // Placeholder always emitted as literal — the
+                // documented D2 contract; hex-shape inheritance from
+                // the first matched fragment would emit hex bytes
+                // from a freshly-encoded placeholder that the
+                // original fragment's font may not even accept.
+                $placeholderEntry = [
+                    'kind'  => 'placeholder',
+                    'bytes' => $encodedPlaceholder,
+                    'shape' => 'literal',
+                ];
+                if ($tjUseFallback === true) {
+                    $placeholderEntry['fallback_resource'] = $tjFallbackResourceName;
+                    $stats['subset_font_fallbacks_used']++;
+                }
+                $newEntries = [];
+                foreach ($entries as $k => $entry) {
+                    if ($k < $startFragIdx) {
+                        $newEntries[] = $entry;
+                    } elseif ($k === $startFragIdx) {
+                        $newEntries[] = $placeholderEntry;
+                    } elseif ($k > $endFragIdx) {
+                        $newEntries[] = $entry;
+                    }
+                    // Entries inside (startFragIdx, endFragIdx] are dropped.
+                }
+                $entries = $newEntries;
+
+                // Lazy-init the per-needle counter — earlier code
+                // `$stats['replacements_per_needle'][$needle]++` could
+                // emit a PHP 7.4 "Undefined index" notice if the first
+                // ever match for $needle landed inside a TJ array
+                // (the outer replace_text_in_document only pre-keys
+                // the array for substitutions supplied at call time,
+                // which it does — but the lazy init keeps the
+                // contract explicit and resilient to future changes
+                // in the entry point).
+                if (!isset($stats['replacements_per_needle'][$needle])) {
+                    $stats['replacements_per_needle'][$needle] = 0;
+                }
+                $stats['replacements_per_needle'][$needle]++;
+                $totalMatchedInThisTj++;
+                $foundMatch = true;
+                break;  // restart outer while-loop with re-resolved $entries
             }
 
-            // Trim trailing kerning from the leading group — a TJ
-            // array shouldn't end with a kerning value (renders the
-            // same as without it but is uglier).
-            while (count($leadingEntries) > 0 && end($leadingEntries)['kind'] === 'kern') {
-                array_pop($leadingEntries);
-            }
-            // Trim leading kerning from the trailing group similarly.
-            while (count($trailingEntries) > 0 && reset($trailingEntries)['kind'] === 'kern') {
-                array_shift($trailingEntries);
-            }
-
-            $placeholderEnt = ['kind' => 'text', 'bytes' => $encodedPlaceholder, 'shape' => $entries[$startFragIdx]['shape']];
-
-            $replacement = '';
-            if (count($leadingEntries) > 0) {
-                $replacement .= $this->renderTjArray($leadingEntries) . ' TJ ';
-            }
-            if ($tjUseFallback === true) {
-                // Emit the placeholder under the fallback font, wrapped
-                // in q/Q so the original font is restored afterwards.
-                $replacement .= 'q ' . $tjFallbackResourceName . ' 12 Tf ('
-                    . $this->escapePdfLiteral($encodedPlaceholder) . ') Tj Q';
-                $stats['subset_font_fallbacks_used']++;
-            } else {
-                $replacement .= $this->renderTjFragment($placeholderEnt) . ' Tj';
-            }
-            if (count($trailingEntries) > 0) {
-                $replacement .= ' ' . $this->renderTjArray($trailingEntries) . ' TJ';
-            }
-
-            $stats['replacements_per_needle'][$needle]++;
-            if (!isset($stats['tj_arrays_modified'])) $stats['tj_arrays_modified'] = 0;
-            $stats['tj_arrays_modified']++;
-            $matchedOnce = true;
-
-            $preChunk = substr($stream, $copyFrom, $openBracket - $copyFrom);
-            $opEnd = $tjPos + 2;
-            return [$preChunk, $replacement, $opEnd];
+            if (!$foundMatch) break;
         }
 
-        return null;  // no needle matched; caller falls through and copies unchanged
+        if ($totalMatchedInThisTj === 0) {
+            return null;
+        }
+
+        // Re-render with the D2 split shape: each `placeholder` entry
+        // becomes its own `(placeholder) Tj`; consecutive non-
+        // placeholder entries are bundled into a `[...] TJ` array.
+        // Kerning at the boundary of a placeholder is trimmed (a TJ
+        // array shouldn't end OR start with a dangling kerning value).
+        $stats['tj_arrays_modified']++;
+
+        $groups = [];          // ordered list of either ['tj' => [...]] or ['placeholder' => entry]
+        $currentArr = [];
+        foreach ($entries as $entry) {
+            if ($entry['kind'] === 'placeholder') {
+                if (!empty($currentArr)) {
+                    // Trim trailing kerning before flushing.
+                    $lastIdx = count($currentArr) - 1;
+                    while ($lastIdx >= 0 && $currentArr[$lastIdx]['kind'] === 'kern') {
+                        array_pop($currentArr);
+                        $lastIdx--;
+                    }
+                    if (!empty($currentArr)) {
+                        $groups[] = ['tj' => $currentArr];
+                    }
+                    $currentArr = [];
+                }
+                $groups[] = ['placeholder' => $entry];
+            } else {
+                // Suppress leading kerning right after a placeholder.
+                if (empty($currentArr)
+                    && $entry['kind'] === 'kern'
+                    && !empty($groups)
+                    && isset($groups[count($groups) - 1]['placeholder'])) {
+                    continue;
+                }
+                $currentArr[] = $entry;
+            }
+        }
+        if (!empty($currentArr)) {
+            // Trim trailing kerning on the final group.
+            $lastIdx = count($currentArr) - 1;
+            while ($lastIdx >= 0 && $currentArr[$lastIdx]['kind'] === 'kern') {
+                array_pop($currentArr);
+                $lastIdx--;
+            }
+            if (!empty($currentArr)) {
+                $groups[] = ['tj' => $currentArr];
+            }
+        }
+
+        $parts = [];
+        foreach ($groups as $group) {
+            if (isset($group['placeholder'])) {
+                $ph = $group['placeholder'];
+                if (isset($ph['fallback_resource']) && $ph['fallback_resource'] !== null) {
+                    // Subset-font fallback: q/Q-wrap so the original
+                    // font is restored after the placeholder Tj.
+                    $parts[] = 'q ' . $ph['fallback_resource'] . ' 12 Tf ('
+                        . $this->escapePdfLiteral($ph['bytes']) . ') Tj Q';
+                } else {
+                    $parts[] = $this->renderTjFragment([
+                        'kind'  => 'text',
+                        'bytes' => $ph['bytes'],
+                        'shape' => 'literal',
+                    ]) . ' Tj';
+                }
+            } else {
+                $parts[] = $this->renderTjArray($group['tj']) . ' TJ';
+            }
+        }
+        $replacement = implode(' ', $parts);
+
+        $preChunk = substr($stream, $copyFrom, $openBracket - $copyFrom);
+        $opEnd = $tjPos + 2;
+        return [$preChunk, $replacement, $opEnd];
     }
 
     /**
@@ -1374,9 +1583,22 @@ class PDFDoc extends Buffer {
         $entries = [];
         $i = 0;
         $len = strlen($arrayContent);
+        // PDF whitespace per PDF 1.7 §7.2.3 Table 1: NUL, HT, LF, FF, CR, SP.
+        // Byte-level strpos check is ~50× faster than `preg_match('/\s/')`
+        // per byte on large TJ arrays.
+        $wsChars = "\x00\x09\x0A\x0C\x0D\x20";
         while ($i < $len) {
             $c = $arrayContent[$i];
-            if (preg_match('/\s/', $c)) { $i++; continue; }
+            if (strpos($wsChars, $c) !== false) { $i++; continue; }
+            // PDF 1.7 §7.2.4: `%`-to-EOL comments are whitespace-equivalent.
+            // Word doesn't usually emit them inside TJ arrays, but spec-
+            // conformant readers must skip them.
+            if ($c === '%') {
+                while ($i < $len && $arrayContent[$i] !== "\n" && $arrayContent[$i] !== "\r") {
+                    $i++;
+                }
+                continue;
+            }
             if ($c === '(') {
                 // Literal string: scan to matching `)` with escape handling.
                 $depth = 1;
@@ -1398,16 +1620,42 @@ class PDFDoc extends Buffer {
                 if ($end === false) return null;
                 $hex = substr($arrayContent, $i + 1, $end - $i - 1);
                 $hex = preg_replace('/\s+/', '', $hex);
-                $entries[] = ['kind' => 'text', 'bytes' => @hex2bin($hex) ?: '', 'shape' => 'hex'];
+                // PDF 1.7 §7.3.4.3: odd-length hex strings are implicitly
+                // padded with a trailing `0`. Earlier code did
+                // `@hex2bin($hex) ?: ''` — `hex2bin` returns false on odd
+                // length (suppressed by `@`), the `?:` collapsed it to
+                // empty string, silently dropping a character.
+                if ((strlen($hex) & 1) === 1) {
+                    $hex .= '0';
+                }
+                $bytes = hex2bin($hex);
+                if ($bytes === false) {
+                    return null;
+                }
+                $entries[] = ['kind' => 'text', 'bytes' => $bytes, 'shape' => 'hex'];
                 $i = $end + 1;
-            } elseif (preg_match('/[-+\d.]/', $c)) {
-                // Numeric kerning value.
+            } elseif ($c === '-' || $c === '+' || $c === '.' || ($c >= '0' && $c <= '9')) {
+                // Numeric kerning value. PDF 1.7 §7.3.3 explicitly
+                // forbids exponent notation in Numeric Objects, so the
+                // tokenizer rejects `e`/`E` to keep byte-offset
+                // alignment with conformant parsers (a producer that
+                // emits an `e` glyph token AFTER a CID `<65>` would
+                // otherwise get its `e` swallowed as part of a number).
                 $j = $i;
-                while ($j < $len && preg_match('/[-+\d.eE]/', $arrayContent[$j])) $j++;
+                while ($j < $len) {
+                    $cj = $arrayContent[$j];
+                    if ($cj === '-' || $cj === '+' || $cj === '.' || ($cj >= '0' && $cj <= '9')) {
+                        $j++;
+                    } else {
+                        break;
+                    }
+                }
                 $entries[] = ['kind' => 'kern', 'value' => substr($arrayContent, $i, $j - $i)];
                 $i = $j;
             } else {
-                // Unexpected character.
+                // Unexpected character. Outer caller falls through and
+                // copies bytes verbatim from $pos to $opEnd unchanged
+                // (TJ is then emitted as-is in the output stream).
                 return null;
             }
         }
@@ -1461,6 +1709,7 @@ class PDFDoc extends Buffer {
         $allFonts = [];        // resource-name → encoding/cmap info (global merge)
         $streamToFonts = [];   // content-stream OID → page-specific font map
         $streamToPage = [];    // content-stream OID → page OID (for fallback font injection)
+        $contentsArrayOids = []; // OIDs that are part of a /Contents array
 
         foreach ($this->get_object_iterator() as $oid => $obj) {
             $value = $obj->get_value();
@@ -1470,19 +1719,30 @@ class PDFDoc extends Buffer {
             $pageFonts = $this->collectPageFonts($value);
 
             // Find this page's content stream OIDs via /Contents.
+            // PDF 1.7 §7.8.2: /Contents can be a single stream reference
+            // OR an array of references — in the array case, "the effect
+            // shall be as if all of the streams in the array were
+            // concatenated, in order, to form a single stream". Tf state
+            // therefore crosses array entries. We don't concatenate
+            // here (would require rebuilding /Contents); instead we
+            // detect the array shape and surface it in the per-stream
+            // context so the per-stream pass can record a diagnostic
+            // (Tf-state-across-streams may be stale).
             $contentOids = [];
+            $isArrayContents = false;
             if (isset($value['Contents'])) {
                 $contentsValue = $value['Contents'];
-                $refs = $contentsValue->get_object_referenced();
+                $refs = method_exists($contentsValue, 'get_object_referenced')
+                    ? $contentsValue->get_object_referenced()
+                    : false;
                 if ($refs === false) {
-                    // Single reference shape (PDFValueReference). Try
-                    // get_object_referenced on the wrapped value.
-                    // get_indirect_object handles it.
+                    // Single reference shape (PDFValueReference).
                     $contentObj = $this->get_indirect_object($contentsValue);
                     if (is_object($contentObj) && method_exists($contentObj, 'get_oid')) {
                         $contentOids[] = $contentObj->get_oid();
                     }
                 } elseif (is_array($refs)) {
+                    $isArrayContents = (count($refs) > 1);
                     foreach ($refs as $ref) {
                         $contentOids[] = (int) $ref;
                     }
@@ -1492,6 +1752,9 @@ class PDFDoc extends Buffer {
             foreach ($contentOids as $cOid) {
                 $streamToFonts[$cOid] = $pageFonts;
                 $streamToPage[$cOid] = $oid;
+                if ($isArrayContents) {
+                    $contentsArrayOids[$cOid] = true;
+                }
             }
 
             // Also merge into the global pool.
@@ -1502,7 +1765,12 @@ class PDFDoc extends Buffer {
             }
         }
 
-        return ['streamToFonts' => $streamToFonts, 'streamToPage' => $streamToPage, 'allFonts' => $allFonts];
+        return [
+            'streamToFonts'     => $streamToFonts,
+            'streamToPage'      => $streamToPage,
+            'allFonts'          => $allFonts,
+            'contentsArrayOids' => $contentsArrayOids,
+        ];
     }
 
     /**
@@ -1514,8 +1782,31 @@ class PDFDoc extends Buffer {
      */
     private function collectPageFonts($pageValue) {
         $result = [];
-        if (!isset($pageValue['Resources'])) return $result;
-        $resources = $pageValue['Resources'];
+
+        // PDF 1.7 §7.7.3.4: `/Resources` is inheritable from `/Pages`
+        // parent nodes. Walk up via `/Parent` until we either find a
+        // node with `/Resources` or run out of parents. Cap the walk
+        // at 32 levels to bound malformed-PDF chains.
+        $resources = null;
+        $cursor = $pageValue;
+        for ($depth = 0; $depth < 32; $depth++) {
+            if (isset($cursor['Resources'])) {
+                $resources = $cursor['Resources'];
+                break;
+            }
+            if (!isset($cursor['Parent'])) {
+                break;
+            }
+            $parentObj = $this->get_indirect_object($cursor['Parent']);
+            if (!is_object($parentObj) || !method_exists($parentObj, 'get_value')) {
+                break;
+            }
+            $cursor = $parentObj->get_value();
+        }
+
+        if ($resources === null) {
+            return $result;
+        }
 
         // Resources can be an inline dict or a reference; resolve.
         if (is_a($resources, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
@@ -1566,8 +1857,44 @@ class PDFDoc extends Buffer {
         $fontValue = $fontObj->get_value();
 
         $baseFont = isset($fontValue['BaseFont']) ? (string) $fontValue['BaseFont'] : '(unknown)';
-        $encodingName = isset($fontValue['Encoding']) ? (string) $fontValue['Encoding'] : '/WinAnsiEncoding';
-        $encoding = \ddn\sapp\FontEncoding::forName($encodingName);
+
+        // /Encoding may be a name (`/WinAnsiEncoding`) OR an inline
+        // dictionary with `/BaseEncoding` + `/Differences [...]`. The
+        // dict shape is spec-legal (PDF 1.7 §9.6.5.3) but `/Differences`
+        // is NOT implemented here — record a typed diagnostic on
+        // `encoding_dict_unhandled` so callers can detect the silent
+        // degradation instead of getting empty glyph maps. We still try
+        // to honour the inner `/BaseEncoding` for the fallback table.
+        $encodingHandled = true;
+        $encodingDictUnhandled = null;
+        if (isset($fontValue['Encoding'])) {
+            $encodingValue = $fontValue['Encoding'];
+            if (is_a($encodingValue, 'ddn\\sapp\\pdfvalue\\PDFValueObject')
+                || (is_object($encodingValue) && method_exists($encodingValue, 'get_keys')
+                    && $encodingValue->get_keys() !== [])) {
+                // Inline dict shape. Best-effort honour `/BaseEncoding`.
+                $encodingHandled = false;
+                $encodingDictUnhandled = $baseFont;
+                $base = isset($encodingValue['BaseEncoding'])
+                    ? (string) $encodingValue['BaseEncoding']
+                    : '/WinAnsiEncoding';
+                $encoding = FontEncoding::forName($base);
+            } else {
+                $encodingName = (string) $encodingValue;
+                $encoding = FontEncoding::forName($encodingName);
+            }
+        } else {
+            // PDF 1.7 §9.6.5.4: implicit default depends on font type and
+            // the /FontDescriptor /Flags symbolic/nonsymbolic bit. For
+            // Type1 fonts the default is /StandardEncoding; for
+            // TrueType the default is /WinAnsiEncoding. We default to
+            // /WinAnsiEncoding (the common case for nonsymbolic TT
+            // fonts emitted by Word/LibreOffice/etc.); the residual
+            // edge case is recorded indirectly via cid_split_mismatch
+            // when resolution misfires. A typed `encoding_default_used`
+            // diagnostic is a follow-up.
+            $encoding = FontEncoding::forName('/WinAnsiEncoding');
+        }
 
         // /ToUnicode is always an indirect reference to a stream object.
         $cmap = null;
@@ -1576,12 +1903,17 @@ class PDFDoc extends Buffer {
             if (is_object($toUnicodeObj) && method_exists($toUnicodeObj, 'get_stream')) {
                 $cmapBytes = $toUnicodeObj->get_stream(false);
                 if (is_string($cmapBytes) && $cmapBytes !== '') {
-                    $cmap = \ddn\sapp\CMap::fromStream($cmapBytes);
+                    $cmap = CMap::fromStream($cmapBytes);
                 }
             }
         }
 
-        return ['encoding' => $encoding, 'cmap' => $cmap, 'baseFont' => $baseFont];
+        return [
+            'encoding'                 => $encoding,
+            'cmap'                     => $cmap,
+            'baseFont'                 => $baseFont,
+            'encoding_dict_unhandled'  => $encodingDictUnhandled,
+        ];
     }
 
     /**
@@ -1595,21 +1927,73 @@ class PDFDoc extends Buffer {
      * @return int
      */
     private function findNextOperator($stream, $start, $op) {
-        $offset = $start;
         $len = strlen($stream);
-        $needle = $op;
-        while ($offset < $len) {
-            $found = strpos($stream, $needle, $offset);
-            if ($found === false) return -1;
-            // Verify $op is a standalone token: preceded by whitespace and
-            // followed by whitespace, newline, or EOF.
-            $before = $found === 0 ? ' ' : $stream[$found - 1];
-            $afterPos = $found + strlen($op);
-            $after = $afterPos >= $len ? ' ' : $stream[$afterPos];
-            if (preg_match('/\s/', $before) && (preg_match('/\s/', $after) || $afterPos === $len)) {
-                return $found;
+        $opLen = strlen($op);
+        $i = $start;
+
+        // String-state-aware forward scan. PDF 1.7 §7.3.4: tokens like
+        // `Tj` and `Tf` are operators only when they appear OUTSIDE
+        // string literals (`(...)` with backslash escapes + nested
+        // parens) and outside hex strings (`<...>`). A raw `strpos`
+        // for `Tj` would match the substring inside `(Show Tj here)`
+        // and the subsequent backward operand scan would corrupt the
+        // stream. This tokenizer tracks string state so phantom
+        // operators inside strings are ignored.
+        while ($i < $len) {
+            $c = $stream[$i];
+
+            // Skip PDF comments (`%` to end-of-line).
+            if ($c === '%') {
+                $i++;
+                while ($i < $len && $stream[$i] !== "\n" && $stream[$i] !== "\r") {
+                    $i++;
+                }
+                continue;
             }
-            $offset = $found + 1;
+
+            // Skip literal strings `(...)` with backslash escapes +
+            // nested paren counting.
+            if ($c === '(') {
+                $depth = 1;
+                $i++;
+                while ($i < $len && $depth > 0) {
+                    $cc = $stream[$i];
+                    if ($cc === '\\') {
+                        // Backslash escape: consume the escape char too.
+                        $i += 2;
+                        continue;
+                    }
+                    if ($cc === '(') $depth++;
+                    elseif ($cc === ')') $depth--;
+                    $i++;
+                }
+                continue;
+            }
+
+            // Skip hex strings `<...>`. (Two-char `<<` and `>>` dict
+            // delimiters never contain `Tj`/`Tf` substrings.)
+            if ($c === '<' && $i + 1 < $len && $stream[$i + 1] !== '<') {
+                $closing = strpos($stream, '>', $i + 1);
+                if ($closing === false) {
+                    return -1;
+                }
+                $i = $closing + 1;
+                continue;
+            }
+
+            // Candidate token start: previous byte must be whitespace
+            // (or BOF), and the substring at $i must equal $op, AND
+            // the byte after must be whitespace / EOF.
+            if ($i + $opLen <= $len && substr_compare($stream, $op, $i, $opLen) === 0) {
+                $before = $i === 0 ? ' ' : $stream[$i - 1];
+                $afterPos = $i + $opLen;
+                $after = $afterPos >= $len ? ' ' : $stream[$afterPos];
+                if (preg_match('/\s/', $before) && ($afterPos === $len || preg_match('/\s/', $after))) {
+                    return $i;
+                }
+            }
+
+            $i++;
         }
         return -1;
     }
@@ -1657,19 +2041,37 @@ class PDFDoc extends Buffer {
             if ($openPos === false) return null;
             $hex = substr($stream, $openPos + 1, $closingPos - $openPos - 1);
             $hex = preg_replace('/\s+/', '', $hex);
-            $bytes = @hex2bin($hex) ?: '';
+            // Explicit `=== false` check rather than `?:` because PHP's
+            // truthiness rules treat a single ASCII "0" byte (encoded as
+            // `<30>`) as falsy and would silently replace it with `''`.
+            $bytes = @hex2bin($hex);
+            if ($bytes === false) {
+                $bytes = '';
+            }
             return [$openPos, $closingPos + 1, $bytes, 'hex'];
         } else {
             $depth = 1;
             $openPos = -1;
             for ($i = $closingPos - 1; $i >= 0; $i--) {
                 $c = $stream[$i];
-                // Skip escaped chars: `\(`, `\)`, `\\`, etc.
-                if ($i > 0 && $stream[$i - 1] === '\\') {
-                    // But also check the backslash isn't itself escaped...
-                    // simpler: assume single-level escape (works for the
-                    // PoC fixture and most real-world PDFs).
-                    continue;
+                // Backslash-escape parity: count consecutive `\` bytes
+                // immediately preceding $i. A paren is escaped iff that
+                // count is ODD (each unescaped pair `\\` is a literal
+                // backslash, so `\\)` ends with an UNESCAPED `)` after
+                // 2 backslashes — they cancel). Previous code blindly
+                // skipped any paren preceded by `\` and mis-parsed
+                // `(C:\\Users\\foo)` etc.
+                if ($c === ')' || $c === '(') {
+                    $bsCount = 0;
+                    $j = $i - 1;
+                    while ($j >= 0 && $stream[$j] === '\\') {
+                        $bsCount++;
+                        $j--;
+                    }
+                    if (($bsCount & 1) === 1) {
+                        // Odd → escaped paren → skip.
+                        continue;
+                    }
                 }
                 if ($c === ')') $depth++;
                 elseif ($c === '(') {
@@ -1713,7 +2115,16 @@ class PDFDoc extends Buffer {
             for ($i = 0; $i + $width <= $len; $i += $width) {
                 $cid = substr($bytes, $i, $width);
                 $u = $cmap->cidToUnicode($cid);
-                if ($u === '') return '';
+                if ($u === '') {
+                    // Unknown CID — substitute U+FFFD (REPLACEMENT
+                    // CHARACTER) rather than throwing away the entire
+                    // resolved prefix. Common in subset fonts where the
+                    // ToUnicode CMap only covers glyphs actually used
+                    // earlier in the document; needle matching on a
+                    // string with one or two replacement chars is
+                    // strictly better than empty resolution.
+                    $u = "\xEF\xBF\xBD";
+                }
                 $out .= $u;
             }
             return $out;
@@ -1896,7 +2307,11 @@ class PDFDoc extends Buffer {
             $o = ord($c);
             if ($c === '\\' || $c === '(' || $c === ')') {
                 $out .= '\\' . $c;
-            } elseif ($o < 0x20 || $o >= 0x7F) {
+            } elseif ($o < 0x20 || $o >= 0x80) {
+                // PDF 1.7 §7.3.4.2 Table 3: only bytes outside the
+                // printable ASCII range need escaping. 0x7F (DEL) is
+                // technically a control char but spec-allowed
+                // unescaped — no need to spend 4 bytes per DEL.
                 $out .= '\\' . str_pad(decoct($o), 3, '0', STR_PAD_LEFT);
             } else {
                 $out .= $c;

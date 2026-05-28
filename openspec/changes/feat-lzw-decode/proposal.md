@@ -1,6 +1,6 @@
 ## Why
 
-`LZWDecode` (PDF 1.7 §7.4.4) is the Lempel-Ziv-Welch variable-width-code compression filter inherited from TIFF/PostScript. It predates `FlateDecode` and shows up primarily on older PDFs (Adobe Acrobat 3-4 era) and PDFs produced by toolchains targeting wide reader compatibility. Like the other filters, it's a hard requirement for downstream PRs to plug into; without it, any chain containing `/LZWDecode` falls through.
+`LZWDecode` (PDF 1.7 §7.4.4) is the Lempel-Ziv-Welch variable-width-code compression filter inherited from TIFF/PostScript. It predates `FlateDecode` and shows up primarily on older PDFs (Adobe Acrobat 3-4 era) and PDFs produced by toolchains targeting wide reader compatibility. Like the other filters, it's a hard requirement for downstream PRs to plug into; without it, any chain containing `/LZWDecode` falls through to the no-op path and the text-replacement pipeline produces corrupted output on those PDFs.
 
 ## What Changes
 

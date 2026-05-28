@@ -40,9 +40,9 @@ The PoC verify (`examples/poc-replace-text.php`) currently passes on a single-Fl
 
 ## Decisions
 
-### D1 — Inline private dispatch helpers, not new public methods
+### D1 — Inline protected-static dispatch helpers, not new public methods
 
-We add two `private` helpers — `apply_filter_chain_decode(string $bytes, array $filters, array $decodeParms): string|false` and `apply_filter_chain_encode(string $bytes, array $filters, array $decodeParms): string|false` — both inside `PDFObject`. The public `get_stream` / `set_stream` shape stays identical; they normalise the `/Filter` value (string → 1-element array) and the parallel `/DecodeParms` (single value → 1-element array), then delegate.
+We add two `protected static` helpers — `apply_filter_chain_decode($bytes, array $filters, array $params)` and `apply_filter_chain_encode($bytes, array $filters, array $params)` — both inside `PDFObject`. (`protected static` rather than `private` so test-suite subclasses can stub the helpers — the chain-ordering verification gate uses this — and matches the existing `FlateDecode` static helper's visibility.) The public `get_stream` / `set_stream` shape stays identical; they normalise the `/Filter` value (string → 1-element array) and the parallel `/DecodeParms` (single value → 1-element array), then delegate.
 
 **Alternative considered:** add a public `apply_filter()` method to `PDFObject`. **Rejected** because it would expose internal-only mechanics, widen the API surface, and create a separate code path that callers might bypass to inject malformed input. The two existing public methods already encapsulate the right level of abstraction.
 
@@ -72,9 +72,17 @@ No new files, no signature changes on dependent classes (`PDFDoc`, `PDFUtilFnc`)
 
 ### D6 — Tests live as round-trip fixture assertions in `examples/`
 
-The existing `examples/poc-replace-text.php` validation gate proves the single-FlateDecode path. We add a sibling `examples/poc-filter-chain-roundtrip.php` (introduced in this change) that builds a synthetic two-filter PDF (`[/ASCIIHexDecode /FlateDecode]`) using only FlateDecode-implemented machinery plus hand-crafted ASCIIHex envelope bytes (since ASCIIHexDecode itself doesn't ship until PR `#01`). The fixture asserts that the dispatcher correctly applies the chain even when only one filter is implemented — the ASCII-hex envelope gets handed off to a stub case that returns `false` and the test asserts that path is taken.
+The existing `examples/poc-replace-text.php` validation gate proves the single-FlateDecode path. We add a sibling `examples/poc-filter-chain-roundtrip.php` (introduced in this change) that exercises four scenarios at the dispatcher contract level:
 
-**Alternative considered:** defer chain-aware tests until PR `#01` (when there's a real second filter to chain). **Rejected** — the dispatch behaviour is the entire contract of this PR; testing it via the stub path locks the contract in before any real filter depends on it.
+1. A single-element `/Filter [/FlateDecode]` array-form round-trip (proves the array shape routes through the chain dispatcher, semantically equivalent to the string form).
+2. An empty `/Filter []` pass-through (REQ-1's empty-chain scenario).
+3. A string-form `/Filter /FlateDecode` round-trip + shape-preservation check (D2; REQ-4).
+4. An unknown filter `/Filter [/SappTestUnknownFilter /FlateDecode]` chain-failure assertion: `get_stream(false)` returns `false`, `set_stream($_, false)` leaves `_stream` + `Length` untouched (REQ-5).
+5. A `/DecodeParms` positional smoke test: single `/Filter [/FlateDecode]` + `/DecodeParms [<</Predictor 1 /Columns 4>>]` round-trip (REQ-3 smoke; Predictor=1 keeps it lossless).
+
+A genuine two-filter `[/<filter-a> /<filter-b>]` round-trip — one that would prove decode/encode ORDERING is correct in the dispatcher — requires a second implemented filter and is therefore deferred to upstream-PRs #01-#04. Each of those PRs' verification gates extends `poc-filter-chain-roundtrip.php` with a two-filter test pairing the new codec with `/FlateDecode`. The chain-ordering scenario in `spec.md` REQ-1 / REQ-2 is locked at the spec layer but un-exercised by this PR's gate alone; the four follow-up PRs are jointly responsible for proving the ordering by induction.
+
+**Alternative considered:** defer chain-aware tests until upstream-PR #01 (when there's a real second filter to chain). **Rejected** — the dispatch behaviour is the entire contract of this PR; testing it via the stub path locks the contract in before any real filter depends on it.
 
 ## Risks / Trade-offs
 
@@ -84,13 +92,13 @@ The existing `examples/poc-replace-text.php` validation gate proves the single-F
 
 - **Trade-off**: We commit to applying filters in a specific order that's normative for the PDF 1.7 spec but contrary to the way some PDF inspectors visualise the chain (some inspectors show outermost-first regardless of operation). → **Mitigation**: the rule is in the dispatcher's PHPDoc with the §7.4.1 ¶3 reference; tests anchor the ordering with explicit `encode(decode($x)) === $x` round-trips.
 
-- **Trade-off**: Adding a chain dispatcher without any second filter to chain means the new helper is technically dead code until PR `#01` lands. → **Mitigation**: the stub-based test in D6 exercises the dispatcher today; PR `#01` only needs to swap the stub `case` for a real `case`.
+- **Trade-off**: Adding a chain dispatcher without any second filter to chain means the new helper is technically dead code until upstream-PR #01 lands. → **Mitigation**: the stub-based test in D6 exercises the dispatcher today; upstream-PR #01 only needs to swap the stub `case` for a real `case`.
 
 - **Trade-off**: Choosing `p_error()` over an exception means callers won't be jolted into handling failures explicitly. → **Mitigation**: this is upstream convention. We document the failure mode clearly in PHPDoc; the `p_error()` log gives operators the signal they need.
 
 ## Migration Plan
 
-No migration is needed for consumers. The change is strictly additive on the input shape: callers handing in a string-form `/Filter` continue to work; callers (mostly OR-side once PR `#01`–`#04` land) handing in array-form `/Filter` start working where they were silently broken before. No data migrations, no schema changes, no version bumps required on `dealfonso/sapp` consumers.
+No migration is needed for consumers. The change is strictly additive on the input shape: callers handing in a string-form `/Filter` continue to work; callers (mostly OR-side once upstream-PR #01–`#04` land) handing in array-form `/Filter` start working where they were silently broken before. No data migrations, no schema changes, no version bumps required on `dealfonso/sapp` consumers.
 
 For the rollback story: revert the single commit on `feat-filter-chain-dispatch`. Because all behaviour for string-form `/Filter` is preserved exactly, the revert is safe even if downstream code has already started using the array form (it just resumes failing in the same way it failed before this change).
 

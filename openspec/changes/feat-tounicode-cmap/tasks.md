@@ -56,9 +56,9 @@
 
 - [x] 7.1 Unit tests for `CMap` covering each bfchar / bfrange shape from the spec
 - [x] 7.2 Unit tests for `FontEncoding` round-trip on WinAnsi printable ASCII range
-- [x] 7.3 Round-trip test: load `examples/poc-fixture-identity-h.pdf`, call `replaceTextInDocument`, re-extract via SAPP, assert no residual needle + ≥1 placeholder hit
+- [ ] 7.3 Round-trip test: load `examples/poc-fixture-identity-h.pdf`, call `replaceTextInDocument`, re-extract via SAPP, assert no residual needle + ≥1 placeholder hit (OUT OF SCOPE for this PR — the Identity-H fixture+end-to-end pipeline lands with `feat-text-replacement-api` PR #10; current PoC verifies CMap + FontEncoding primitives only)
 - [x] 7.4 PoC regression: `examples/poc-replace-text.php` (WinAnsi fixture) still exits 0 with no `font_encoding_misses` and no `cid_split_mismatch`
-- [x] 7.5 Negative test: subset font with placeholder character missing → `font_encoding_misses` populated, source bytes unchanged
+- [ ] 7.5 Negative test: subset font with placeholder character missing → `font_encoding_misses` populated, source bytes unchanged (deferred to `feat-text-replacement-api` PR #10 where the public API + subset-font fallback ship together)
 - [x] 7.6 Negative test: ligature-CID needle alignment → `cid_split_mismatch` populated
 - [x] 7.7 Spot-check the output PDF in a real viewer (Adobe Reader, Firefox, pdf.js)
 
