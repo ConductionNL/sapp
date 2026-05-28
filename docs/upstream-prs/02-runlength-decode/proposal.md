@@ -17,3 +17,8 @@ Posting this PR after `/ASCIIHexDecode` lands (or alongside it as a parallel PR)
 
 - **Spec target:** PDF 1.7 §7.4.5 (RunLengthDecode Filter).
 - **Out of scope:** filter chaining (PR #05), other filters (other PRs in the series), compression-optimal encoding (we emit a simple length-prefixed literal stream on the encode path).
+
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-runlength-decode/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/runlength-decode-filter/spec.md`). See `design.md` for the D1–D6 decisions, including the truncation fail-safe contract (`return false`) and the 64× decode-amplification trust note.

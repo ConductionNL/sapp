@@ -210,6 +210,231 @@ class PDFObject implements ArrayAccess {
     }
 
     /**
+     * Decode a RunLengthDecode-encoded stream per PDF 1.7 §7.4.5.
+     *
+     * Length-byte semantics:
+     *   - 0 <= L <= 127  → copy next L+1 literal bytes
+     *   - L == 128       → EOD marker (stop)
+     *   - 129 <= L <= 255 → repeat next byte (257 - L) times
+     *
+     * Bytes after EOD are ignored. Truncated literal or repeat blocks
+     * (input runs out before delivering all required bytes) → p_error +
+     * return `false` (per the chain dispatcher's `=== false` short-
+     * circuit contract; downstream filters MUST NOT see partial output).
+     * Missing EOD also treated as truncation.
+     *
+     * Trust assumption: input is treated as well-formed. Worst-case
+     * decode amplification is 64× (2-byte input → 128-byte output via
+     * a repeat block). On untrusted input a 16 MB malicious stream of
+     * repeat blocks decompresses to ~1 GB. Callers concerned about DoS
+     * MUST validate input source before passing it here; an explicit
+     * output-size cap can be added in a follow-up change.
+     *
+     * @param string $_stream Encoded stream bytes.
+     * @param mixed  $params  Unused (RunLengthDecode takes no parameters per Table 5).
+     *
+     * @return string|false Decoded binary bytes on success; `false` on
+     *                      truncation / missing-EOD failure so the
+     *                      filter chain aborts cleanly.
+     */
+    protected static function RunLengthDecode($_stream, $params) {
+        $out = '';
+        $len = strlen($_stream);
+        $i = 0;
+        $hadEod = false;
+
+        while ($i < $len) {
+            $L = ord($_stream[$i]);
+            $i++;
+
+            if ($L === 128) {
+                $hadEod = true;
+                break;
+            }
+
+            if ($L <= 127) {
+                // Literal block: copy next L+1 bytes.
+                $copy = $L + 1;
+                if ($i + $copy > $len) {
+                    p_error('RunLengthDecode: truncated literal block (need '.$copy.' bytes, '.($len - $i).' available)');
+                    return false;
+                }
+                $out .= substr($_stream, $i, $copy);
+                $i += $copy;
+            } else {
+                // Repeat block: copy next byte (257 - L) times.
+                if ($i >= $len) {
+                    p_error('RunLengthDecode: truncated repeat block (no byte to repeat)');
+                    return false;
+                }
+                $count = 257 - $L;
+                $out .= str_repeat($_stream[$i], $count);
+                $i++;
+            }
+        }
+
+        if ($hadEod === false) {
+            p_error('RunLengthDecode: input ended without EOD marker (0x80)');
+            return false;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Encode binary bytes via RunLengthEncode per PDF 1.7 §7.4.5.
+     *
+     * Greedy run detection: when 2+ adjacent identical bytes appear,
+     * flush any pending literal block and emit a repeat block (capped at
+     * 128 bytes per block). Otherwise accumulate literals (capped at 128
+     * per block). Always emits the trailing 0x80 EOD marker, including
+     * for empty input (output is a single byte).
+     *
+     * TODO(opt): the threshold for breaking out of literal mode is set at
+     * 2 adjacent identical bytes — that's the smallest run a repeat block
+     * can encode (length byte + 1 data byte = 2 output bytes; vs. 2 input
+     * bytes inside a literal block = 1+2 = 3 output bytes when the literal
+     * block has to be closed). For input shapes like `"ABBC"` this bloats
+     * the output by 1 byte vs. an optimal-RLE split (`\x00A\xFFB\x00C\x80`
+     * = 7 bytes vs. the optimal `\x03ABBC\x80` = 6 bytes). Raising the
+     * threshold from 2 to 3 would close that gap on the most common
+     * pathological shape; deferred to a follow-up so the change here
+     * stays minimal and the existing fixtures' expected byte sequences
+     * remain stable.
+     *
+     * @param string $_stream Raw binary input.
+     * @param mixed  $params  Unused.
+     *
+     * @return string Encoded stream including EOD marker.
+     */
+    protected static function RunLengthEncode($_stream, $params) {
+        $out = '';
+        $len = strlen($_stream);
+        $i = 0;
+
+        while ($i < $len) {
+            // Try to extend a run from position $i.
+            $runByte = $_stream[$i];
+            $runLen = 1;
+            while ($i + $runLen < $len && $_stream[$i + $runLen] === $runByte && $runLen < 128) {
+                $runLen++;
+            }
+
+            if ($runLen >= 2) {
+                // Repeat block: length byte = 257 - runLen.
+                $out .= chr(257 - $runLen) . $runByte;
+                $i += $runLen;
+                continue;
+            }
+
+            // Accumulate a literal block. Cap at 128 bytes. The block
+            // ends at end-of-stream OR when a run of 2+ starts (so we
+            // can emit the repeat block).
+            $literalStart = $i;
+            $literalLen = 0;
+            while ($i < $len && $literalLen < 128) {
+                // Peek ahead: if the next 2 bytes are identical, stop
+                // accumulating so the repeat block can take them.
+                if ($i + 1 < $len && $_stream[$i] === $_stream[$i + 1]) {
+                    break;
+                }
+                $i++;
+                $literalLen++;
+            }
+
+            // Literal block: length byte = literalLen - 1, followed by bytes.
+            $out .= chr($literalLen - 1) . substr($_stream, $literalStart, $literalLen);
+        }
+
+        // EOD marker.
+        $out .= chr(128);
+        return $out;
+    }
+
+    /**
+     * Decode an ASCIIHexDecode-encoded stream per PDF 1.7 §7.4.2.
+     *
+     * Accepts the alphabet `0..9 A..F a..f` plus whitespace plus the
+     * EOD marker `>`. Whitespace is stripped before parsing. Odd-length
+     * input is padded with a `0` nibble per §7.4.2 ¶3. Bytes after `>`
+     * are ignored. Illegal characters → `p_error()` + return `false`
+     * (matching the chain dispatcher's `=== false` fail-safe and
+     * upstream `p_error`'s default return semantics; the chain arm
+     * MUST short-circuit on failure so downstream filters do not see
+     * corrupted bytes).
+     *
+     * @param string $_stream Encoded stream bytes.
+     * @param mixed  $params  Unused (ASCIIHexDecode takes no parameters per Table 5).
+     *
+     * @return string|false Decoded binary bytes on success; `false` on
+     *                      illegal-character or hex2bin failure so the
+     *                      filter chain aborts cleanly.
+     */
+    protected static function ASCIIHexDecode($_stream, $params) {
+        // Find the EOD marker; everything after `>` is ignored. EOD is
+        // mandatory per §7.4.2 but we tolerate a missing EOD by treating
+        // the whole input as the data region (matches Adobe Reader).
+        $eodPos = strpos($_stream, '>');
+        $hexRegion = $eodPos === false ? $_stream : substr($_stream, 0, $eodPos);
+
+        // Strip the PDF whitespace set (§7.5.1: NUL, HT, LF, FF, CR, SP).
+        $compact = preg_replace('/[\\x00\\x09\\x0a\\x0c\\x0d\\x20]/', '', $hexRegion);
+
+        // Validate the alphabet.
+        if (preg_match('/[^0-9A-Fa-f]/', $compact) === 1) {
+            p_error('ASCIIHexDecode: illegal character in encoded stream');
+            return false;
+        }
+
+        // Odd-length: pad the trailing nibble with `0` per §7.4.2 ¶3.
+        if ((strlen($compact) % 2) === 1) {
+            $compact .= '0';
+        }
+
+        // The alphabet check above guarantees `hex2bin` can't legitimately
+        // fail here — drop the historical `@` suppression so unexpected
+        // failures surface in PHP's error reporting.
+        $bytes = hex2bin($compact);
+        if ($bytes === false) {
+            // Defensive — paired-validation passed but hex2bin still
+            // disagreed. Fail-safe per the chain dispatcher contract.
+            p_error('ASCIIHexDecode: hex2bin failed despite alphabet validation');
+            return false;
+        }
+        return $bytes;
+    }
+
+    /**
+     * Encode binary bytes via ASCIIHexEncode per PDF 1.7 §7.4.2.
+     *
+     * Emits uppercase hex pairs terminated by the EOD marker `>`. Line
+     * wraps inserted at 80 columns (Adobe-conventional; readers MUST
+     * tolerate any width per §7.4.2). Empty input emits just `>`.
+     *
+     * @param string $_stream Raw binary input.
+     * @param mixed  $params  Unused.
+     *
+     * @return string Encoded stream including EOD marker.
+     */
+    protected static function ASCIIHexEncode($_stream, $params) {
+        $hex = strtoupper(bin2hex($_stream));
+        if ($hex === '') {
+            return '>';
+        }
+        // Chunk at 80 columns and re-join with newlines.
+        $wrapped = chunk_split($hex, 80, "\n");
+        // chunk_split appends a trailing separator; trim it before the EOD.
+        $wrapped = rtrim($wrapped, "\n");
+        // If the final hex chunk lands exactly on the 80-col boundary,
+        // appending `>` would push that line to 81 chars. Insert a
+        // newline before the EOD so no line exceeds 80.
+        if (strlen($hex) % 80 === 0) {
+            return $wrapped . "\n>";
+        }
+        return $wrapped . '>';
+    }
+
+    /**
      * Normalise the `/Filter` entry to a plain array of filter-name strings.
      *
      * PDF 1.7 §7.4.1 ¶2: /Filter may be either a name (e.g. /FlateDecode)
@@ -351,6 +576,20 @@ class PDFObject implements ArrayAccess {
                     }
                     $bytes = $decoded;
                     break;
+                case 'ASCIIHexDecode':
+                    $decoded = self::ASCIIHexDecode($bytes, $params[$i] ?? null);
+                    if ($decoded === false) {
+                        return false;
+                    }
+                    $bytes = $decoded;
+                    break;
+                case 'RunLengthDecode':
+                    $decoded = self::RunLengthDecode($bytes, $params[$i] ?? null);
+                    if ($decoded === false) {
+                        return false;
+                    }
+                    $bytes = $decoded;
+                    break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");
                     return false;
@@ -383,6 +622,12 @@ class PDFObject implements ArrayAccess {
                         return false;
                     }
                     $bytes = $compressed;
+                    break;
+                case 'ASCIIHexDecode':
+                    $bytes = self::ASCIIHexEncode($bytes, $params[$i] ?? null);
+                    break;
+                case 'RunLengthDecode':
+                    $bytes = self::RunLengthEncode($bytes, $params[$i] ?? null);
                     break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");
