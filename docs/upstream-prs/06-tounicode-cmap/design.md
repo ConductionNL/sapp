@@ -103,3 +103,7 @@ Within a single document, multiple pages may reference the same font. The resolv
 | Refactor surface — the resolver depends on private PDFObject internals | Low | The resolver uses only the public PDFObject API (get_value, get_stream); no friend-access required |
 | Concurrent-document use breaks the resolver's caching | Low | The resolver is per-document; cache is scoped to a `resolveAll()` call |
 | PR is too big for one review | Medium-High | Offer in the issue: split into (a) CMap parser standalone, (b) FontEncodingResolver consuming the parser. Two-PR path is cleaner but doubles round-trip |
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-tounicode-cmap/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/tounicode-cmap-resolution/spec.md`).

@@ -55,3 +55,7 @@
 - [ ] 7.2 No new dependencies — pure PHP only.
 - [ ] 7.3 REQ-01 through REQ-09 each have a passing verification step.
 - [ ] 7.4 Empirical measurement on PoC PDFs (the OR-side `pdf-anonymisation` change's PoC milestone) — document which CMap operator forms actually appear in real Woo PDFs vs. what we cover here.
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-tounicode-cmap/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/tounicode-cmap-resolution/spec.md`).
