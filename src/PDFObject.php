@@ -219,12 +219,23 @@ class PDFObject implements ArrayAccess {
      *
      * Bytes after EOD are ignored. Truncated literal or repeat blocks
      * (input runs out before delivering all required bytes) → p_error +
-     * return raw input. Missing EOD also treated as truncation.
+     * return `false` (per the chain dispatcher's `=== false` short-
+     * circuit contract; downstream filters MUST NOT see partial output).
+     * Missing EOD also treated as truncation.
+     *
+     * Trust assumption: input is treated as well-formed. Worst-case
+     * decode amplification is 64× (2-byte input → 128-byte output via
+     * a repeat block). On untrusted input a 16 MB malicious stream of
+     * repeat blocks decompresses to ~1 GB. Callers concerned about DoS
+     * MUST validate input source before passing it here; an explicit
+     * output-size cap can be added in a follow-up change.
      *
      * @param string $_stream Encoded stream bytes.
      * @param mixed  $params  Unused (RunLengthDecode takes no parameters per Table 5).
      *
-     * @return string|false Decoded binary bytes; original stream on truncation failure.
+     * @return string|false Decoded binary bytes on success; `false` on
+     *                      truncation / missing-EOD failure so the
+     *                      filter chain aborts cleanly.
      */
     protected static function RunLengthDecode($_stream, $params) {
         $out = '';
@@ -246,7 +257,7 @@ class PDFObject implements ArrayAccess {
                 $copy = $L + 1;
                 if ($i + $copy > $len) {
                     p_error('RunLengthDecode: truncated literal block (need '.$copy.' bytes, '.($len - $i).' available)');
-                    return $_stream;
+                    return false;
                 }
                 $out .= substr($_stream, $i, $copy);
                 $i += $copy;
@@ -254,7 +265,7 @@ class PDFObject implements ArrayAccess {
                 // Repeat block: copy next byte (257 - L) times.
                 if ($i >= $len) {
                     p_error('RunLengthDecode: truncated repeat block (no byte to repeat)');
-                    return $_stream;
+                    return false;
                 }
                 $count = 257 - $L;
                 $out .= str_repeat($_stream[$i], $count);
@@ -264,7 +275,7 @@ class PDFObject implements ArrayAccess {
 
         if ($hadEod === false) {
             p_error('RunLengthDecode: input ended without EOD marker (0x80)');
-            return $_stream;
+            return false;
         }
 
         return $out;

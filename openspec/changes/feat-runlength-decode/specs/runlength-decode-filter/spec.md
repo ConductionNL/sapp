@@ -30,7 +30,7 @@ The encoder MUST emit a sequence of length-prefixed blocks (literal or repeat) t
 
 #### Scenario: Literal-only input
 
-- **WHEN** the input is a 5-byte string with no adjacent duplicates (e.g. `"abcde"`)
+- **WHEN** the input is a 5-byte string with no adjacent duplicates (e.g. `"abcde"`; note: `"Hello"` does NOT qualify — its `ll` pair is a 2-byte run that the greedy encoder flushes as a separate repeat block)
 - **THEN** the encoder output MUST begin with `\x04` (length byte = literalLen - 1 = 4) followed by the 5 literal bytes and MUST end with `\x80` (EOD)
 
 #### Scenario: Repeat-only input
@@ -54,19 +54,31 @@ For any input byte string `$P`, `RunLengthDecode(RunLengthEncode($P, null), null
 
 ### Requirement: RunLengthDecode SHALL fail safely on truncation
 
-If the decoder encounters end-of-input before delivering all bytes for a literal block, before delivering the repeat byte for a repeat block, or before encountering EOD — it MUST call `p_error()` and MUST return the raw input bytes unchanged.
+If the decoder encounters end-of-input before delivering all bytes for a literal block, before delivering the repeat byte for a repeat block, or before encountering EOD — it MUST call `p_error()` and MUST return `false` (matching the chain dispatcher's `=== false` short-circuit contract; downstream filters MUST NOT observe a partially-decoded buffer).
 
 #### Scenario: Truncated literal block
 
 - **WHEN** the input is `\x05ABC` (length byte says "copy 6 literals" but only 3 follow)
 - **THEN** the decoder MUST call `p_error()`
-- **AND** MUST return the original input bytes unchanged
+- **AND** the return value MUST be `false`
 
 #### Scenario: Truncated repeat block
 
 - **WHEN** the input is `\xFE` (length byte says "repeat next byte 3 times" but no byte follows)
 - **THEN** the decoder MUST call `p_error()`
-- **AND** MUST return the original input bytes unchanged
+- **AND** the return value MUST be `false`
+
+#### Scenario: Missing EOD treated as truncation
+
+- **WHEN** the input is `\x02ABC` (3-byte literal block delivered, no `\x80` follows)
+- **THEN** the decoder MUST call `p_error()`
+- **AND** the return value MUST be `false`
+
+#### Scenario: Chain-failure propagation on outer-RunLength layer
+
+- GIVEN an object with `/Filter [/RunLengthDecode /FlateDecode]` and a raw `_stream` whose RunLength layer is truncated (missing EOD or incomplete block)
+- WHEN `get_stream(false)` is invoked
+- THEN the chain dispatcher MUST short-circuit at the RunLength arm and return `false`; the inner `FlateDecode` arm MUST NOT see the partial buffer
 
 ## MODIFIED Requirements
 
