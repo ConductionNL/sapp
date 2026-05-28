@@ -839,6 +839,18 @@ class PDFObject implements ArrayAccess {
      * per block). Always emits the trailing 0x80 EOD marker, including
      * for empty input (output is a single byte).
      *
+     * TODO(opt): the threshold for breaking out of literal mode is set at
+     * 2 adjacent identical bytes — that's the smallest run a repeat block
+     * can encode (length byte + 1 data byte = 2 output bytes; vs. 2 input
+     * bytes inside a literal block = 1+2 = 3 output bytes when the literal
+     * block has to be closed). For input shapes like `"ABBC"` this bloats
+     * the output by 1 byte vs. an optimal-RLE split (`\x00A\xFFB\x00C\x80`
+     * = 7 bytes vs. the optimal `\x03ABBC\x80` = 6 bytes). Raising the
+     * threshold from 2 to 3 would close that gap on the most common
+     * pathological shape; deferred to a follow-up so the change here
+     * stays minimal and the existing fixtures' expected byte sequences
+     * remain stable.
+     *
      * @param string $_stream Raw binary input.
      * @param mixed  $params  Unused.
      *
