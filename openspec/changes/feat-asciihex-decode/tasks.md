@@ -1,6 +1,6 @@
 ## 1. Pre-flight
 
-- [ ] 1.1 Confirm `feat-filter-chain-dispatch` (PR `#05`) is merged into `work/text-replacement` before starting — it's a hard dependency
+- [ ] 1.1 Confirm `feat-filter-chain-dispatch` (upstream-PR #05) is merged into `work/text-replacement` before starting — it's a hard dependency
 - [ ] 1.2 Branch off `work/text-replacement` as `feat/asciihex-decode`
 - [ ] 1.3 Re-read PDF 1.7 §7.4.2 and confirm decoder rules (whitespace + odd-length + EOD + alphabet)
 
@@ -16,7 +16,7 @@
 
 ## 4. Chain-dispatch integration
 
-- [ ] 4.1 Add a `case '/ASCIIHexDecode'` arm to `apply_filter_chain_decode` (introduced in PR `#05`) routing to `self::ASCIIHexDecode(...)`
+- [ ] 4.1 Add a `case '/ASCIIHexDecode'` arm to `apply_filter_chain_decode` (introduced in upstream-PR #05) routing to `self::ASCIIHexDecode(...)`
 - [ ] 4.2 Add the symmetric arm in `apply_filter_chain_encode` routing to `self::ASCIIHexEncode(...)`
 
 ## 5. Tests / verification

@@ -23,7 +23,7 @@ The `q/Q` pair (PDF 1.7 §8.4.4 ¶3) saves/restores the entire graphics state st
 
 **Goals:**
 
-- Recover the substitution that PRs `#06`/`#07` skip due to subset-font encoding misses.
+- Recover the substitution that upstream-PRs #06 / #07 skip due to subset-font encoding misses.
 - Produce a content stream that renders correctly in every PDF reader (Adobe, Foxit, pdf.js, poppler, Preview).
 - Inject the fallback font resource at most once per page (idempotent).
 - The polished `replaceTextInDocument` API is stable: same signature, same diagnostic-key naming, full PHPDoc — ready for the upstream submission.
@@ -57,7 +57,7 @@ If the page being modified doesn't have its own `/Resources` (it inherits from a
 
 ### D4 — Fallback ONLY fires when the active font can't encode
 
-We do NOT use the fallback as the default. The active-font-first rule from PR `#06` is still primary; the fallback is only the recovery path. This minimises the visual disruption (a placeholder in the document's actual font is preferable to a placeholder in Helvetica when both are options).
+We do NOT use the fallback as the default. The active-font-first rule from upstream-PR #06 is still primary; the fallback is only the recovery path. This minimises the visual disruption (a placeholder in the document's actual font is preferable to a placeholder in Helvetica when both are options).
 
 ### D5 — `subset_font_fallbacks_used` is the diagnostic counter
 

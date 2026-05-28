@@ -28,7 +28,7 @@
 
 - [ ] 5.1 Update `docs/upstream-prs/05-filter-chaining/proposal.md` with the dispatcher contract that landed (mirror what's in this change's `proposal.md`)
 - [ ] 5.2 Update `docs/upstream-prs/05-filter-chaining/design.md` with the D1–D6 decision log
-- [ ] 5.3 Update `docs/upstream-prs/05-filter-chaining/tasks.md` with the implementation note about PR `#01`–`#04` plug-in points (one `case` arm per filter)
+- [ ] 5.3 Update `docs/upstream-prs/05-filter-chaining/tasks.md` with the implementation note about upstream-PR #01–`#04` plug-in points (one `case` arm per filter)
 - [ ] 5.4 Carry forward the `Posted at: <pending>` placeholder in `issue.md` — do NOT post upstream yet (per the fork-and-give-back ordering)
 
 ## 6. Quality gate

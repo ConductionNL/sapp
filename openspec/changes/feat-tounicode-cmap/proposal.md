@@ -8,8 +8,8 @@ This is the largest single piece of the text-replacement feature and the hardest
 
 - Add CMap parsing for `/ToUnicode` streams (PDF 1.7 §9.10.3 + Adobe ToUnicode CMap Tech Note 5411) plus the implicit encodings (`/WinAnsiEncoding`, `/MacRomanEncoding`, `/StandardEncoding`, `/Identity-H`, `/Identity-V`) for simple fonts.
 - Build forward (text → CID-byte-sequence) and reverse (CID-byte-sequence → text) maps per font referenced by a page's `/Resources/Font`.
-- Walk the content stream's text-showing operators (`Tj`, `'`, `"`, and `TJ` partially — full `TJ` is PR `#07`), track the current font from the `Tf` operator, and match the needle in TEXT SPACE (after CID→Unicode resolution), not byte space.
-- Emit the placeholder in CID space using the FORWARD map of the currently active font. If the placeholder's Unicode characters can't be encoded via the active font's forward map, emit a `font-cannot-encode` diagnostic per substitution per stream (PR `#08` adds the Helvetica fallback that recovers from this).
+- Walk the content stream's text-showing operators (`Tj`, `'`, `"`, and `TJ` partially — full `TJ` is upstream-PR #07), track the current font from the `Tf` operator, and match the needle in TEXT SPACE (after CID→Unicode resolution), not byte space.
+- Emit the placeholder in CID space using the FORWARD map of the currently active font. If the placeholder's Unicode characters can't be encoded via the active font's forward map, emit a `font_encoding_misses` diagnostic per substitution per stream (upstream-PR #08 adds the Helvetica fallback that recovers from this).
 - Public API on `PDFDoc` stays the same shape (`replaceTextInDocument(array $substitutions): array`); the diagnostic surface gains `font_encoding_misses: array<int oid, array<string needle, string font_name>>`.
 
 ## Capabilities
