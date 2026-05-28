@@ -210,6 +210,89 @@ class PDFObject implements ArrayAccess {
     }
 
     /**
+     * Decode an ASCIIHexDecode-encoded stream per PDF 1.7 §7.4.2.
+     *
+     * Accepts the alphabet `0..9 A..F a..f` plus whitespace plus the
+     * EOD marker `>`. Whitespace is stripped before parsing. Odd-length
+     * input is padded with a `0` nibble per §7.4.2 ¶3. Bytes after `>`
+     * are ignored. Illegal characters → `p_error()` + return `false`
+     * (matching the chain dispatcher's `=== false` fail-safe and
+     * upstream `p_error`'s default return semantics; the chain arm
+     * MUST short-circuit on failure so downstream filters do not see
+     * corrupted bytes).
+     *
+     * @param string $_stream Encoded stream bytes.
+     * @param mixed  $params  Unused (ASCIIHexDecode takes no parameters per Table 5).
+     *
+     * @return string|false Decoded binary bytes on success; `false` on
+     *                      illegal-character or hex2bin failure so the
+     *                      filter chain aborts cleanly.
+     */
+    protected static function ASCIIHexDecode($_stream, $params) {
+        // Find the EOD marker; everything after `>` is ignored. EOD is
+        // mandatory per §7.4.2 but we tolerate a missing EOD by treating
+        // the whole input as the data region (matches Adobe Reader).
+        $eodPos = strpos($_stream, '>');
+        $hexRegion = $eodPos === false ? $_stream : substr($_stream, 0, $eodPos);
+
+        // Strip the PDF whitespace set (§7.5.1: NUL, HT, LF, FF, CR, SP).
+        $compact = preg_replace('/[\\x00\\x09\\x0a\\x0c\\x0d\\x20]/', '', $hexRegion);
+
+        // Validate the alphabet.
+        if (preg_match('/[^0-9A-Fa-f]/', $compact) === 1) {
+            p_error('ASCIIHexDecode: illegal character in encoded stream');
+            return false;
+        }
+
+        // Odd-length: pad the trailing nibble with `0` per §7.4.2 ¶3.
+        if ((strlen($compact) % 2) === 1) {
+            $compact .= '0';
+        }
+
+        // The alphabet check above guarantees `hex2bin` can't legitimately
+        // fail here — drop the historical `@` suppression so unexpected
+        // failures surface in PHP's error reporting.
+        $bytes = hex2bin($compact);
+        if ($bytes === false) {
+            // Defensive — paired-validation passed but hex2bin still
+            // disagreed. Fail-safe per the chain dispatcher contract.
+            p_error('ASCIIHexDecode: hex2bin failed despite alphabet validation');
+            return false;
+        }
+        return $bytes;
+    }
+
+    /**
+     * Encode binary bytes via ASCIIHexEncode per PDF 1.7 §7.4.2.
+     *
+     * Emits uppercase hex pairs terminated by the EOD marker `>`. Line
+     * wraps inserted at 80 columns (Adobe-conventional; readers MUST
+     * tolerate any width per §7.4.2). Empty input emits just `>`.
+     *
+     * @param string $_stream Raw binary input.
+     * @param mixed  $params  Unused.
+     *
+     * @return string Encoded stream including EOD marker.
+     */
+    protected static function ASCIIHexEncode($_stream, $params) {
+        $hex = strtoupper(bin2hex($_stream));
+        if ($hex === '') {
+            return '>';
+        }
+        // Chunk at 80 columns and re-join with newlines.
+        $wrapped = chunk_split($hex, 80, "\n");
+        // chunk_split appends a trailing separator; trim it before the EOD.
+        $wrapped = rtrim($wrapped, "\n");
+        // If the final hex chunk lands exactly on the 80-col boundary,
+        // appending `>` would push that line to 81 chars. Insert a
+        // newline before the EOD so no line exceeds 80.
+        if (strlen($hex) % 80 === 0) {
+            return $wrapped . "\n>";
+        }
+        return $wrapped . '>';
+    }
+
+    /**
      * Normalise the `/Filter` entry to a plain array of filter-name strings.
      *
      * PDF 1.7 §7.4.1 ¶2: /Filter may be either a name (e.g. /FlateDecode)
@@ -351,6 +434,13 @@ class PDFObject implements ArrayAccess {
                     }
                     $bytes = $decoded;
                     break;
+                case 'ASCIIHexDecode':
+                    $decoded = self::ASCIIHexDecode($bytes, $params[$i] ?? null);
+                    if ($decoded === false) {
+                        return false;
+                    }
+                    $bytes = $decoded;
+                    break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");
                     return false;
@@ -383,6 +473,9 @@ class PDFObject implements ArrayAccess {
                         return false;
                     }
                     $bytes = $compressed;
+                    break;
+                case 'ASCIIHexDecode':
+                    $bytes = self::ASCIIHexEncode($bytes, $params[$i] ?? null);
                     break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");

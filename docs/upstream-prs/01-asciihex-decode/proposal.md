@@ -22,3 +22,12 @@ This feature is the first in a series adding decoder coverage for the text-relev
 - **Downstream consumers:** PDF objects using `/Filter /ASCIIHexDecode` become readable / writable. Nothing previously working regresses.
 - **Spec target:** PDF 1.7 §7.4.2 (ASCIIHexDecode Filter).
 - **Out of scope:** filter chaining (`/Filter [/X /Y]` array form, separate PR), other filters in the series (separate PRs).
+
+
+---
+
+---
+
+## Implementation note
+
+See `openspec/changes/feat-asciihex-decode/design.md` (the canonical artefact) for the shipped-implementation note. This file keeps the original proposal/design/tasks content for the eventual upstream submission to dealfonso/sapp; implementation specifics are tracked in the OpenSpec change to avoid duplicate-source drift.
