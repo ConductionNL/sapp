@@ -6,7 +6,7 @@
 
 ## 2. Tokeniser TJ support
 
-- [x] 2.1 Extend `PDFObject::tokeniseOperators` (introduced in PR `#06`) to recognise `TJ` array operands
+- [x] 2.1 Extend `PDFObject::tokeniseOperators` (introduced in upstream-PR #06) to recognise `TJ` array operands
 - [x] 2.2 For each TJ, emit per-fragment text-showing entries with `parent_tj_index` link (D1)
 - [x] 2.3 Preserve kerning numbers as non-text-showing entries between fragments
 - [x] 2.4 Reject nested-array operands via `p_error` (OQ2)

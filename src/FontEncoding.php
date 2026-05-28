@@ -73,24 +73,42 @@ class FontEncoding
      *
      * @return FontEncoding
      */
+    /** @var array<string, FontEncoding> Cache for the standard encodings. */
+    private static $instanceCache = [];
+
     public static function forName($name) {
         $name = trim($name);
         if ($name === '' || $name[0] !== '/') $name = '/' . $name;
+
+        // Cache the resolved instance per name so multi-page documents
+        // don't pay the table-build cost (two loops over 256 entries
+        // each) on every byteToUnicode invocation. The standard
+        // encoding tables are immutable, so reuse is safe.
+        if (isset(self::$instanceCache[$name])) {
+            return self::$instanceCache[$name];
+        }
         switch ($name) {
             case '/WinAnsiEncoding':
-                return new self($name, self::winAnsiTable());
+                $inst = new self($name, self::winAnsiTable());
+                break;
             case '/MacRomanEncoding':
-                return new self($name, self::macRomanTable());
+                $inst = new self($name, self::macRomanTable());
+                break;
             case '/StandardEncoding':
-                return new self($name, self::standardTable());
+                $inst = new self($name, self::standardTable());
+                break;
             case '/Identity-H':
             case '/Identity-V':
                 // Identity passthrough: no implicit byte→codepoint table;
                 // resolution requires a ToUnicode CMap.
-                return new self($name, []);
+                $inst = new self($name, []);
+                break;
             default:
-                return new self($name, []);
+                $inst = new self($name, []);
+                break;
         }
+        self::$instanceCache[$name] = $inst;
+        return $inst;
     }
 
     /**

@@ -102,7 +102,7 @@ function runReplace(string $pdfBytes, array $substitutions): array
 {
     $doc = PDFDoc::from_string($pdfBytes);
     if ($doc === false) return ['stats' => null, 'decoded' => '', 'output' => ''];
-    $stats = $doc->replaceTextInDocument($substitutions);
+    $stats = $doc->replace_text_in_document($substitutions);
     $output = $doc->to_pdf_file_s(true);
 
     $reloaded = PDFDoc::from_string($output);

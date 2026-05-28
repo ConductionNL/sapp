@@ -187,6 +187,14 @@ class CMap
             $hiInt = hexdec($hiHex);
             $cidWidth = strlen($loHex) / 2;  // bytes
 
+            // Adobe Tech Note 5411 §1.4.5: a single bfrange MUST NOT
+            // span more than 256 codes. Reject larger ranges to bound
+            // memory use against malicious CMaps that would expand to
+            // (e.g.) 65K entries via `<0001> <FFFF> <0041>`.
+            if (($hiInt - $loInt) > 255) {
+                continue;
+            }
+
             if ($contiguousDst !== '') {
                 // Contiguous form: dst increments.
                 $dstStart = hexdec($contiguousDst);
