@@ -23,3 +23,8 @@
 - [ ] 4.1 No regression in FlateDecode or ASCIIHexDecode paths.
 - [ ] 4.2 No new dependencies.
 - [ ] 4.3 Spec REQ-01 through REQ-04 each have a passing verification step.
+
+
+---
+
+> **Implementation note**: canonical task list lives in `openspec/changes/feat-runlength-decode/tasks.md` (kept up to date with the chain-failure-propagation test, the boundary tests, and the dispatcher's bare `'RunLengthDecode'` case-label note).

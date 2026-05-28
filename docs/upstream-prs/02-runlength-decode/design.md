@@ -27,3 +27,8 @@ The decoder lives as a `protected static` helper on `PDFObject`, dispatch is the
 | Off-by-one on the literal-run length (the spec's "length + 1" / "257 - length" inverse) | Medium | Three explicit unit tests covering minimum (`length=0` → 1 byte literal), middle, and maximum (`length=127` → 128-byte literal) boundary cases |
 | Missing EOD marker in input — decoder runs past the buffer | Low | The decoder MUST tolerate truncated input gracefully; route through `p_error` on overrun |
 | Encode path produces larger output than the FlateDecode equivalent | Acceptable | Documented in `proposal.md` §What Changes; RLE is not for compression here |
+
+
+---
+
+> **Implementation note**: canonical design lives in `openspec/changes/feat-runlength-decode/design.md` (D1–D6). The truncation fail-safe ships as `return false` per the chain dispatcher's `=== false` short-circuit contract; this matches upstream `p_error()`'s default return and ensures downstream filters never see a partially-decoded buffer.
