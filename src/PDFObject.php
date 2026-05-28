@@ -210,6 +210,209 @@ class PDFObject implements ArrayAccess {
     }
 
     /**
+     * Decode an ASCII85Decode-encoded stream per PDF 1.7 §7.4.3.
+     *
+     * Base-85 encoding: 5 ASCII chars in `!..u` (codepoints 33..117)
+     * decode to 4 binary bytes. The single char `z` is a shortcut for
+     * 4 zero bytes (only valid at a group boundary). EOD marker is `~>`.
+     * Whitespace anywhere is ignored. Trailing partial group of `k`
+     * chars (2 ≤ k ≤ 4) decodes to `k-1` binary bytes, padded with `u`
+     * (84) to a full 5-char group. A trailing 1-char partial group is
+     * spec-illegal (§7.4.3 partial-group rule is `2 ≤ k ≤ 4`).
+     *
+     * Adobe-tolerance: optional leading `<~` marker is stripped if
+     * present (btoa-style start marker; PDF 1.7 doesn't mention it but
+     * some readers tolerate it).
+     *
+     * 32-bit overflow guard: the spec-imposed maximum decoded value
+     * for a 5-char group is `s8W-!` = 0xFFFFFFFF = 2^32 - 1. Any group
+     * that arithmetically computes higher (e.g. `tttt` padded with `u`
+     * via the partial-group rule yields 4,384,231,064) is spec-illegal
+     * and rejected. Note that `uuuuu` is NOT a valid encoding of
+     * 2^32 - 1 — it computes to 4,437,053,124, which is what triggers
+     * the guard.
+     *
+     * Failure paths (illegal char, 1-char partial group, overflow,
+     * regex compile failure) → p_error + return `false` per the chain
+     * dispatcher's `=== false` short-circuit contract; downstream
+     * filters MUST NOT see partial output.
+     *
+     * @param string $_stream Encoded stream bytes.
+     * @param mixed  $params  Unused (ASCII85Decode takes no parameters per Table 5).
+     *
+     * @return string|false Decoded binary bytes on success; `false` on
+     *                      any spec-violation failure (illegal char,
+     *                      1-char partial group, overflow, or PCRE
+     *                      compile-time / limit failure).
+     */
+    protected static function ASCII85Decode($_stream, $params) {
+        // Strip optional leading `<~` (Adobe-tolerant per OQ1).
+        if (substr($_stream, 0, 2) === '<~') {
+            $_stream = substr($_stream, 2);
+        }
+
+        // Find EOD `~>`; everything after is ignored. Missing EOD is
+        // tolerated (Adobe-compatible per D5).
+        $eodPos = strpos($_stream, '~>');
+        $dataRegion = $eodPos === false ? $_stream : substr($_stream, 0, $eodPos);
+
+        // Strip whitespace. preg_replace returns null on PCRE compile
+        // failure or limit hit — defensively treat that as a hard
+        // decode failure rather than letting null propagate to strlen()
+        // (deprecation on PHP 8.1+, TypeError on PHP 9.0).
+        $compact = preg_replace('/[\\x00\\x09\\x0a\\x0c\\x0d\\x20]/', '', $dataRegion);
+        if ($compact === null) {
+            p_error('ASCII85Decode: whitespace-strip regex failed (PCRE limit or compile error)');
+            return false;
+        }
+
+        $out = '';
+        $len = strlen($compact);
+        $i = 0;
+        while ($i < $len) {
+            // `z` shortcut: 4 zero bytes. Only valid at a group boundary,
+            // which holds by construction here — `$i` advances either by
+            // 1 (z) or by `$groupLen` (read-group), so we are always at
+            // a boundary when we enter the loop body.
+            if ($compact[$i] === 'z') {
+                $out .= "\x00\x00\x00\x00";
+                $i++;
+                continue;
+            }
+
+            // Read up to 5 chars for the next group.
+            $groupLen = min(5, $len - $i);
+
+            // A 1-char trailing partial group is spec-illegal
+            // (§7.4.3 partial-group rule is `2 ≤ k ≤ 4`).
+            if ($groupLen === 1) {
+                p_error('ASCII85Decode: trailing 1-char partial group is spec-illegal (§7.4.3 requires 2 ≤ k ≤ 4)');
+                return false;
+            }
+
+            $group = substr($compact, $i, $groupLen);
+            $i += $groupLen;
+
+            // Validate alphabet.
+            for ($g = 0; $g < $groupLen; $g++) {
+                $c = ord($group[$g]);
+                if ($c < 33 || $c > 117) {
+                    p_error('ASCII85Decode: illegal character (codepoint '.$c.') outside !..u alphabet');
+                    return false;
+                }
+            }
+
+            // Pad trailing partial group with `u` (84) to a full 5 chars.
+            $padded = $groupLen < 5 ? ($group . str_repeat('u', 5 - $groupLen)) : $group;
+
+            // Compute the 32-bit unsigned big-endian integer.
+            // n = c0*85^4 + c1*85^3 + c2*85^2 + c3*85 + c4 (each c_i is char - 33).
+            $n = 0;
+            for ($g = 0; $g < 5; $g++) {
+                $n = $n * 85 + (ord($padded[$g]) - 33);
+            }
+
+            // Overflow check: max valid 5-char group is `s8W-!`
+            // (= 2^32 - 1). `uuuuu` arithmetically yields 4,437,053,124
+            // which is 142,085,829 above the cap.
+            if ($n > 4294967295) {
+                p_error('ASCII85Decode: group overflows 32-bit unsigned (value '.$n.')');
+                return false;
+            }
+
+            // Pack as big-endian 4 bytes.
+            $bytes = chr(($n >> 24) & 0xFF)
+                   . chr(($n >> 16) & 0xFF)
+                   . chr(($n >> 8) & 0xFF)
+                   . chr($n & 0xFF);
+
+            // Emit only (groupLen - 1) bytes for a partial trailing group.
+            $emit = $groupLen < 5 ? ($groupLen - 1) : 4;
+            $out .= substr($bytes, 0, $emit);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Encode binary bytes via ASCII85Encode per PDF 1.7 §7.4.3.
+     *
+     * Emits 5 ASCII chars in `!..u` per 4 input bytes. Aligned 4-zero-
+     * byte groups use the `z` shortcut. Trailing partial group of `k`
+     * input bytes (1 ≤ k ≤ 3) is right-padded with `\x00` to 4 bytes,
+     * encoded, and emitted as `k+1` chars (the padding chars are
+     * stripped from the output).
+     *
+     * Output is terminated by the EOD marker `~>`. Empty input emits
+     * just the EOD marker.
+     *
+     * @param string $_stream Raw binary input.
+     * @param mixed  $params  Unused.
+     *
+     * @return string Encoded stream including EOD marker.
+     */
+    protected static function ASCII85Encode($_stream, $params) {
+        $out = '';
+        $len = strlen($_stream);
+        $i = 0;
+
+        // Process full 4-byte groups.
+        while ($i + 4 <= $len) {
+            $b0 = ord($_stream[$i]);
+            $b1 = ord($_stream[$i + 1]);
+            $b2 = ord($_stream[$i + 2]);
+            $b3 = ord($_stream[$i + 3]);
+
+            if ($b0 === 0 && $b1 === 0 && $b2 === 0 && $b3 === 0) {
+                // Aligned 4-zero-byte group → `z` shortcut.
+                $out .= 'z';
+                $i += 4;
+                continue;
+            }
+
+            // Compute the 32-bit unsigned big-endian integer.
+            // Requires 64-bit PHP ints — the upstream sapp composer
+            // constraint (^7.4 || ^8.0) effectively guarantees this on
+            // any supported platform. Defensive 32-bit masking has been
+            // removed: `0xFFFFFFFF` is parsed as float on 32-bit PHP and
+            // `& 0xFFFFFFFF` then breaks the result.
+            $n = ($b0 << 24) | ($b1 << 16) | ($b2 << 8) | $b3;
+
+            // Convert to base-85, MSB first.
+            $c4 = $n % 85; $n = intdiv($n, 85);
+            $c3 = $n % 85; $n = intdiv($n, 85);
+            $c2 = $n % 85; $n = intdiv($n, 85);
+            $c1 = $n % 85; $n = intdiv($n, 85);
+            $c0 = $n;
+            $out .= chr($c0 + 33) . chr($c1 + 33) . chr($c2 + 33) . chr($c3 + 33) . chr($c4 + 33);
+
+            $i += 4;
+        }
+
+        // Trailing partial group: pad with \x00, encode, emit (k+1) chars.
+        $remaining = $len - $i;
+        if ($remaining > 0) {
+            $padded = substr($_stream, $i) . str_repeat("\x00", 4 - $remaining);
+            $b0 = ord($padded[0]);
+            $b1 = ord($padded[1]);
+            $b2 = ord($padded[2]);
+            $b3 = ord($padded[3]);
+            $n = (($b0 << 24) | ($b1 << 16) | ($b2 << 8) | $b3) & 0xFFFFFFFF;
+            if ($n < 0) { $n += 4294967296; }
+
+            $c4 = $n % 85; $n = intdiv($n, 85);
+            $c3 = $n % 85; $n = intdiv($n, 85);
+            $c2 = $n % 85; $n = intdiv($n, 85);
+            $c1 = $n % 85; $n = intdiv($n, 85);
+            $c0 = $n;
+            $chars = chr($c0 + 33) . chr($c1 + 33) . chr($c2 + 33) . chr($c3 + 33) . chr($c4 + 33);
+            $out .= substr($chars, 0, $remaining + 1);
+        }
+
+        return $out . '~>';
+    }
+
+    /**
      * Decode a RunLengthDecode-encoded stream per PDF 1.7 §7.4.5.
      *
      * Length-byte semantics:
@@ -590,6 +793,13 @@ class PDFObject implements ArrayAccess {
                     }
                     $bytes = $decoded;
                     break;
+                case 'ASCII85Decode':
+                    $decoded = self::ASCII85Decode($bytes, $params[$i] ?? null);
+                    if ($decoded === false) {
+                        return false;
+                    }
+                    $bytes = $decoded;
+                    break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");
                     return false;
@@ -628,6 +838,9 @@ class PDFObject implements ArrayAccess {
                     break;
                 case 'RunLengthDecode':
                     $bytes = self::RunLengthEncode($bytes, $params[$i] ?? null);
+                    break;
+                case 'ASCII85Decode':
+                    $bytes = self::ASCII85Encode($bytes, $params[$i] ?? null);
                     break;
                 default:
                     p_error("unknown compression method /$name in filter chain at position $i");

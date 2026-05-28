@@ -23,3 +23,8 @@ Posted after #01 and #02 so the maintainer's review pattern is established.
 - **Spec target:** PDF 1.7 §7.4.3 (ASCII85Decode Filter).
 - **Why this filter matters more than its raw frequency suggests:** typically paired with FlateDecode in chains. Single-filter handling won't help these chained cases — those wait on PR #05 (filter chaining). But the underlying decoder MUST be in place first, so this PR ships independently.
 - **Out of scope:** filter chaining (PR #05 unlocks the pairing with FlateDecode), other filters in the series.
+
+
+---
+
+> **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-ascii85-decode/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/ascii85-decode-filter/spec.md`). Key as-shipped facts: spec violations (illegal char, 1-char partial group, overflow beyond `s8W-!` = `2^32-1`, PCRE failure) → `p_error()` + `return false` per the chain dispatcher's `=== false` contract. Encoder requires 64-bit PHP ints (defensive 32-bit masking removed — it was both dead on 64-bit and broken on 32-bit).
