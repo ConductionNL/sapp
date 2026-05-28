@@ -155,7 +155,14 @@ class PDFObject implements ArrayAccess {
      * @param string               $_stream Already-decompressed bytes.
      * @param array<string, mixed> $params  Predictor / Columns / BitsPerComponent / Colors.
      *
-     * @return string|null Predictor-inverted bytes; null on parameter rejection.
+     * @return string|false Predictor-inverted bytes on success; `false`
+     *                      on parameter rejection (Predictor outside
+     *                      {1,10..15}, Colors≠1, BitsPerComponent≠8, or
+     *                      an unsupported per-row filter byte such as
+     *                      PNG Paeth / Average). Callers MUST check
+     *                      `=== false` (matching `p_error()`'s default
+     *                      return) — earlier versions of this method
+     *                      documented `null` but never returned it.
      */
     protected static function applyPngPredictor($_stream, $params) {
         switch ($params["Predictor"]->get_int()) {
@@ -211,9 +218,17 @@ class PDFObject implements ArrayAccess {
             switch ($filter_byte) {
                 case 0: 
                     break;
-                case 1: 
-                    for ($i = 1; $i < $columns; $i++)
-                        $data[$i] = ($data[$i] + $data[$i-1]) % 256;
+                case 1:
+                    // PNG Sub filter: pixel[i] = pixel[i] + pixel[i-1].
+                    // ord/chr wrapping required because $data is a PHP
+                    // string — direct `+` on single-character strings
+                    // coerces to numeric (`'a'+'b' = 0+0 = 0`) and
+                    // produces broken output for non-numeric bytes.
+                    // This was a latent upstream bug; the right time to
+                    // fix it is now that LZWDecode also routes through.
+                    for ($i = 1; $i < $columns; $i++) {
+                        $data[$i] = chr((ord($data[$i]) + ord($data[$i-1])) % 256);
+                    }
                     break;
                 case 2: 
                     for ($i = 0; $i < $columns; $i++) {
@@ -318,13 +333,19 @@ class PDFObject implements ArrayAccess {
      * After LZW decode, the PNG predictor (if specified via
      * /DecodeParms/Predictor >= 10) is applied via `applyPngPredictor`.
      *
-     * Dictionary overflow without an intervening clear code → p_error +
-     * return raw input (D6 fail-safe).
+     * Dictionary overflow without an intervening clear code, truncated
+     * bit stream (EOF before EOD code 257), or out-of-range code → all
+     * `p_error()` + `return false` per the chain dispatcher's `=== false`
+     * short-circuit contract; downstream filters MUST NOT see partial
+     * output. Predictor rejection inside `applyPngPredictor` also
+     * propagates as `false`.
      *
      * @param string $_stream Encoded byte stream.
      * @param mixed  $params  /DecodeParms (Predictor, EarlyChange, Columns, Colors, BitsPerComponent).
      *
-     * @return string|false Decoded bytes; original stream on overflow / truncation failure.
+     * @return string|false Decoded bytes on success; `false` on any
+     *                      truncation / overflow / out-of-range /
+     *                      predictor-rejection failure.
      */
     protected static function LZWDecode($_stream, $params) {
         $earlyChange = 1;
@@ -357,7 +378,7 @@ class PDFObject implements ArrayAccess {
             if ($code === null) {
                 // Truncated input without EOD — fail-safe.
                 p_error('LZWDecode: bit stream exhausted before EOD code (257)');
-                return $_stream;
+                return false;
             }
             if ($code === $EOD) {
                 break;
@@ -376,7 +397,7 @@ class PDFObject implements ArrayAccess {
                 if ($prev !== null) {
                     if ($nextCode >= $MAX_DICT_SIZE) {
                         p_error('LZWDecode: dictionary overflow at index '.$nextCode.' with no clear code');
-                        return $_stream;
+                        return false;
                     }
                     $dict[$nextCode] = $prev . $entry[0];
                     $nextCode++;
@@ -388,23 +409,36 @@ class PDFObject implements ArrayAccess {
                 $out .= $entry;
                 if ($nextCode >= $MAX_DICT_SIZE) {
                     p_error('LZWDecode: dictionary overflow on KwKwK at index '.$nextCode);
-                    return $_stream;
+                    return false;
                 }
                 $dict[$nextCode] = $entry;
                 $nextCode++;
                 $prev = $entry;
             } else {
                 p_error('LZWDecode: code '.$code.' out of range (nextCode='.$nextCode.')');
-                return $_stream;
+                return false;
             }
 
-            // EarlyChange code-width advance. The decoder lags the
-            // encoder's dictionary by exactly one entry (the very first
-            // post-CLEAR read doesn't add an entry, because $prev is
-            // null until the second read). To stay in lockstep on the
-            // bit-width transitions, the decoder advances one iteration
-            // earlier than the raw threshold suggests — we compare
-            // ($nextCode + 1) against the encoder's threshold.
+            // Code-width advance. Two independent concerns ride this
+            // line; documenting both so future readers don't conflate
+            // them:
+            //
+            // (1) Decoder-lag correction. The decoder's dictionary
+            //     trails the encoder's by exactly one entry (the first
+            //     post-CLEAR read doesn't add an entry because $prev is
+            //     still null). The `+1` in `($nextCode + 1)` is the
+            //     fix for that off-by-one — it stays in lockstep with
+            //     the encoder regardless of EarlyChange.
+            //
+            // (2) EarlyChange. PDF 1.7 §7.4.4.3 Table 8 / Adobe Tech
+            //     Note 5603: with EarlyChange=1 (default), the width
+            //     advances after filling 2^width − 1 entries; with
+            //     EarlyChange=0, after 2^width. That's why the
+            //     threshold subtracts `$earlyChange`.
+            //
+            // The two adjustments are orthogonal. The `+1` does not
+            // depend on EarlyChange; both EarlyChange settings work
+            // correctly with it.
             $threshold = (1 << $codeWidth) - $earlyChange;
             if (($nextCode + 1) >= $threshold && $codeWidth < 12) {
                 $codeWidth++;
@@ -417,8 +451,11 @@ class PDFObject implements ArrayAccess {
             if ($predictor >= 10) {
                 $flateParams = self::build_flate_params($params);
                 $predicted = self::applyPngPredictor($out, $flateParams);
-                if ($predicted === null) {
-                    // p_error already emitted by predictor.
+                if ($predicted === false) {
+                    // p_error already emitted inside the predictor;
+                    // propagate the dispatcher's `=== false` short-circuit
+                    // contract upward so downstream chain filters don't
+                    // see the half-decoded buffer.
                     return false;
                 }
                 $out = $predicted;

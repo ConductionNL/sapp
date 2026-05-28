@@ -7,9 +7,10 @@
 
 ## 2. Refactor: lift PNG predictor out of FlateDecode
 
-- [x] 2.1 Add `protected static function applyPngPredictor(string $bytes, array $params)` in `src/PDFObject.php` containing the existing predictor logic
+- [x] 2.1 Add `protected static function applyPngPredictor(string $bytes, array $params): string|false` in `src/PDFObject.php` containing the existing predictor logic (docblock fixed to `string|false`; method never returned `null` despite earlier docblock claim)
 - [x] 2.2 Update `FlateDecode` to call `applyPngPredictor` instead of inlining the row-filter loop
 - [x] 2.3 Verify `examples/poc-replace-text.php` still exits 0 (predictor path unchanged for FlateDecode callers)
+- [x] 2.4 Fix pre-existing PNG Sub-filter string-arithmetic bug — `$data[$i] = ($data[$i] + $data[$i-1]) % 256` coerced single-char strings to numeric and produced broken output. Now uses `chr((ord(...) + ord(...)) % 256)` mirroring the Up filter
 
 ## 3. Bit-stream helpers
 
@@ -22,8 +23,8 @@
 - [x] 4.2 Initialise dictionary (256 single-byte entries + reserved 256/257)
 - [x] 4.3 Implement the state machine: clear code, EOD, user codes, KwKwK special case
 - [x] 4.4 Honour `EarlyChange` (default 1; honour 0 if specified) — D5
-- [x] 4.5 Cap dictionary growth at 4096; `p_error` + return raw on overflow — D6
-- [x] 4.6 After LZW decode, call `applyPngPredictor` if `Predictor >= 10`
+- [x] 4.5 Cap dictionary growth at 4096; on overflow / KwKwK overflow / truncation / out-of-range code → `p_error()` + `return false` (matching chain dispatcher's `=== false` short-circuit contract; downstream filters MUST NOT see partial output)
+- [x] 4.6 After LZW decode, call `applyPngPredictor` if `Predictor >= 10`; propagate `false` upward unchanged (note: `applyPngPredictor` docblock previously said `null` but always returned `string|false` — fixed in 2.x scope)
 
 ## 5. Encode helper
 
@@ -35,17 +36,17 @@
 
 ## 6. Chain-dispatch integration
 
-- [x] 6.1 Add `case '/LZWDecode'` arms in both `apply_filter_chain_decode` and `apply_filter_chain_encode`
+- [x] 6.1 Add `case 'LZWDecode'` arms in both `apply_filter_chain_decode` and `apply_filter_chain_encode` (note: dispatcher strips leading `/` — case label is the bare name without slash)
 
 ## 7. Tests / verification
 
 - [x] 7.1 Round-trip fixture `examples/poc-filter-roundtrip-lzw.php`: 2048-byte buffer, default params
 - [x] 7.2 Round-trip fixture with `EarlyChange = 0`
-- [x] 7.3 Round-trip fixture with PNG predictor (`Predictor = 12, Columns = 4`)
+- [x] 7.3 Round-trip fixture with PNG predictor (`Predictor = 12, Columns = 4`) — filter byte 0 (None) AND filter byte 1 (Sub) coverage (Sub path exercises the previously-broken string-arithmetic loop)
 - [x] 7.4 Adobe-compat test: decode a reference fixture produced by Adobe Distiller (or Ghostscript with `-sFilter=LZW`) and assert the expected plaintext
 - [x] 7.5 Verify `examples/poc-replace-text.php` still exits 0
-- [x] 7.6 Negative test: dictionary-overflow stream → `p_error` + unchanged input
-- [x] 7.7 Chain test `[/LZWDecode /FlateDecode]` round-trip
+- [x] 7.6 Negative tests (each MUST return `false`): dictionary overflow; truncated bit stream; out-of-range code (300, no entries assigned yet); predictor rejection (`Predictor=15` + `Colors=3` triggers `applyPngPredictor` → `false`)
+- [x] 7.7 Chain test `[/LZWDecode /FlateDecode]` round-trip + chain-failure-propagation test (outer truncated LZW MUST short-circuit before inner Flate runs)
 
 ## 8. Upstream-PR draft
 
