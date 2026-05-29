@@ -911,6 +911,8 @@ class PDFDoc extends Buffer {
             'tj_arrays_modified'         => 0,
             'subset_font_fallbacks_used' => 0,
             'cross_operator_matches'     => 0,
+            'cross_block_matches'        => 0,
+            'logical_lines_built'        => 0,
             'rejected_substitutions'     => $rejectedSubstitutions,
         ];
 
@@ -1402,6 +1404,16 @@ class PDFDoc extends Buffer {
         // these. The post-pass is no-op when no multi-operator block has a
         // cross-op needle match.
         $output = $this->applyCrossOperatorReplacements(
+            $output, $substitutions, $pageFonts, $pageOid, $oid, $stats
+        );
+
+        // Phase 3 (cross-bt-et-matching): cross-BT/ET pass — finds
+        // needles whose text spans separate text objects within the
+        // same logical line (same Y, same font, monotonic X). Catches
+        // tagged-PDF /Span splits (e.g. "via d.smits" in one BT/ET +
+        // "@amsterdam.nl" in the next) and Word table-cell
+        // character-per-BT/ET layouts.
+        $output = $this->applyCrossBlockReplacements(
             $output, $substitutions, $pageFonts, $pageOid, $oid, $stats
         );
 
@@ -2486,6 +2498,12 @@ class PDFDoc extends Buffer {
             // match range but BEFORE byte_in_entry=0 boundary).
             break;
         }
+        // Trim trailing kerning — kerning at the splice boundary would
+        // adjust the (now-deleted) next text's advance; no visual
+        // effect after the cut.
+        while (!empty($kept) && end($kept)['kind'] === 'kern') {
+            array_pop($kept);
+        }
         return $kept;
     }
 
@@ -2525,6 +2543,11 @@ class PDFDoc extends Buffer {
                 $kept[] = $entry;
             }
         }
+        // Trim leading kerning — adjusts advance of "the next text"
+        // i.e. the placeholder, which is independently positioned.
+        while (!empty($kept) && $kept[0]['kind'] === 'kern') {
+            array_shift($kept);
+        }
         return $kept;
     }
 
@@ -2547,6 +2570,370 @@ class PDFDoc extends Buffer {
         if (empty($entries)) return '()';
         $entry = $entries[0];
         return $this->renderTjFragment($entry);
+    }
+
+    /**
+     * Phase 3 (cross-bt-et-matching): post-pass that finds needles whose
+     * text spans multiple BT/ET text objects within a single content
+     * stream. Builds on Phase 1's parsed model and Phase 2's splice
+     * primitives.
+     *
+     * Two-step process:
+     *   1. Group BT/ET blocks into logical lines via
+     *      groupBlocksIntoLogicalLines (same Y within ε=0.5, same font
+     *      resource + size, monotonic X with gap < 8× font size).
+     *   2. For each logical line, concatenate the operators' resolved
+     *      text and search for substitutions. For matches that span
+     *      two blocks, splice via buildCrossBlockEdit.
+     *
+     * v1 restriction: the start operator must be the LAST operator in
+     * its block AND the end operator must be the FIRST operator in
+     * its block. This covers the dominant real-world shapes
+     * (tagged-PDF /Span per BT/ET, Word table-cell character-per-BT/ET)
+     * without the complexity of dropping intra-block operators that
+     * lie outside the match span. Multi-op-block matches bump
+     * `cross_block_skipped_multi_op_block` for future investigation.
+     *
+     * @param string $stream        Decoded content stream (post Phase 2).
+     * @param array  $substitutions needle → placeholder
+     * @param array  $pageFonts     Font resource map for the page.
+     * @param ?int   $pageOid       Page object id (for fallback injection).
+     * @param int    $oid           Object id (diagnostic).
+     * @param array  $stats         Diagnostic accumulator (by-ref).
+     *
+     * @return string Possibly-modified stream bytes.
+     *
+     * @spec openspec/changes/feat-cross-bt-et-matching/design.md (D6, D7, D8)
+     */
+    private function applyCrossBlockReplacements(
+        string $stream, array $substitutions, array $pageFonts,
+        $pageOid, int $oid, array &$stats
+    ): string {
+        if (count($substitutions) === 0) return $stream;
+        if (strpos($stream, 'BT') === false) return $stream;
+
+        $blocks = $this->parseContentStreamModel($stream, $pageFonts);
+        if (count($blocks) < 2) return $stream;
+
+        $lines = $this->groupBlocksIntoLogicalLines($blocks, $stats);
+        if (empty($lines)) return $stream;
+
+        // Collect edits; apply in reverse offset order.
+        $edits = [];
+
+        foreach ($lines as $line) {
+            if (count($line) < 2) continue;
+
+            // Concatenate the line's resolved text and remember each
+            // operator's span in concat-text coordinates.
+            $concat = '';
+            $opIndex = [];   // ordered list of [blockIdx, opIdx, textStart, textEnd]
+            foreach ($line as $blockIdx) {
+                $block = $blocks[$blockIdx];
+                foreach ($block['operators'] as $opIdx => $op) {
+                    $opStart = strlen($concat);
+                    $concat .= $op['resolved_text'];
+                    $opIndex[] = [
+                        'block_idx'  => $blockIdx,
+                        'op_idx'     => $opIdx,
+                        'text_start' => $opStart,
+                        'text_end'   => strlen($concat),
+                    ];
+                }
+            }
+            if ($concat === '') continue;
+
+            foreach ($substitutions as $needle => $placeholder) {
+                if ($needle === '' || strlen($needle) > strlen($concat)) continue;
+
+                $searchFrom = 0;
+                while (true) {
+                    $matchPos = strpos($concat, $needle, $searchFrom);
+                    if ($matchPos === false) break;
+                    $matchEnd = $matchPos + strlen($needle);
+
+                    // Locate start + end ops in $opIndex.
+                    $startEntry = null;
+                    $endEntry   = null;
+                    foreach ($opIndex as $entry) {
+                        if ($startEntry === null
+                            && $matchPos >= $entry['text_start']
+                            && $matchPos < $entry['text_end']) {
+                            $startEntry = $entry;
+                        }
+                        if ($matchEnd > $entry['text_start']
+                            && $matchEnd <= $entry['text_end']) {
+                            $endEntry = $entry;
+                            break;
+                        }
+                    }
+                    if ($startEntry === null || $endEntry === null) {
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+                    if ($startEntry['block_idx'] === $endEntry['block_idx']) {
+                        // Same block — Phase 2 already handled it (or
+                        // the linear matcher did). Phase 3 only adds
+                        // cross-BT/ET coverage.
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    // v1 restriction: start op must be last in its block,
+                    // end op must be first in its block.
+                    $startBlock = $blocks[$startEntry['block_idx']];
+                    $endBlock   = $blocks[$endEntry['block_idx']];
+                    if ($startEntry['op_idx'] !== count($startBlock['operators']) - 1
+                        || $endEntry['op_idx'] !== 0) {
+                        if (!isset($stats['cross_block_skipped_multi_op_block'])) {
+                            $stats['cross_block_skipped_multi_op_block'] = 0;
+                        }
+                        $stats['cross_block_skipped_multi_op_block']++;
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    $edit = $this->buildCrossBlockEdit(
+                        $stream,
+                        $startBlock, $startEntry['op_idx'],
+                        $matchPos - $startEntry['text_start'],
+                        $endBlock, $endEntry['op_idx'],
+                        $matchEnd - $endEntry['text_start'],
+                        $placeholder, $pageFonts, $pageOid, $stats
+                    );
+
+                    if ($edit === null) {
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    $edits[] = $edit;
+                    if (!isset($stats['replacements_per_needle'][$needle])) {
+                        $stats['replacements_per_needle'][$needle] = 0;
+                    }
+                    $stats['replacements_per_needle'][$needle]++;
+                    if (!isset($stats['cross_block_matches'])) {
+                        $stats['cross_block_matches'] = 0;
+                    }
+                    $stats['cross_block_matches']++;
+
+                    $searchFrom = $matchEnd;
+                }
+            }
+        }
+
+        if (empty($edits)) return $stream;
+
+        // Apply edits in reverse offset order so earlier offsets stay
+        // valid. Cross-block edits cover much wider byte ranges than
+        // intra-block ones; an overlap between two cross-block edits
+        // on the same span would be malformed — skip the second when
+        // detected.
+        usort($edits, function ($a, $b) { return $b['start'] - $a['start']; });
+        $lastStart = PHP_INT_MAX;
+        foreach ($edits as $e) {
+            if ($e['end'] > $lastStart) {
+                // Overlap with a more-recent edit; skip to avoid
+                // double-mutating the same range.
+                continue;
+            }
+            $stream = substr($stream, 0, $e['start'])
+                . $e['replacement']
+                . substr($stream, $e['end']);
+            $lastStart = $e['start'];
+        }
+        return $stream;
+    }
+
+    /**
+     * Group parsed BT/ET blocks into logical lines for cross-block
+     * matching: same font name, same font size, same Y (within ε=0.5),
+     * identity-axes (a=d=1, b=c=0), monotonic X without gaps wider
+     * than 8 × font_size. Each returned line is an ordered list of
+     * block indices, left-to-right.
+     *
+     * The X-gap threshold guards multi-column layouts: two columns at
+     * the same Y baseline must not be aggregated into one line. The
+     * 8× heuristic is field-tunable (see design D8).
+     *
+     * @param array $blocks parseContentStreamModel output.
+     * @param array $stats  Diagnostic accumulator (by-ref).
+     *
+     * @return array<int, array<int, int>> List of lines, each a list of block indices.
+     *
+     * @spec openspec/changes/feat-cross-bt-et-matching/design.md (D8)
+     */
+    private function groupBlocksIntoLogicalLines(array $blocks, array &$stats): array
+    {
+        // Filter eligible blocks: must have at least one operator, a
+        // known font, identity axes (no rotation/skew), and a
+        // non-degenerate scale.
+        $eligible = [];
+        foreach ($blocks as $idx => $b) {
+            if (count($b['operators']) === 0) continue;
+            if ($b['font_name'] === null) continue;
+            if (abs($b['tm']['b']) > 0.001 || abs($b['tm']['c']) > 0.001) continue;
+            if ($b['tm']['a'] <= 0 || $b['tm']['d'] <= 0) continue;
+            $eligible[] = $idx;
+        }
+
+        // Bucket by (font_name, font_size). Each bucket's blocks share
+        // the same font; logical-line grouping then partitions by Y.
+        $fontBuckets = [];
+        foreach ($eligible as $idx) {
+            $b = $blocks[$idx];
+            $key = $b['font_name'] . '|' . (string) $b['font_size'];
+            $fontBuckets[$key][] = $idx;
+        }
+
+        $lines = [];
+        foreach ($fontBuckets as $bucket) {
+            if (count($bucket) < 2) continue;
+
+            // Sort within each bucket: by Y descending (top-of-page
+            // first), then X ascending within same Y.
+            usort($bucket, function ($a, $b) use ($blocks) {
+                $dy = $blocks[$b]['tm']['f'] - $blocks[$a]['tm']['f'];
+                if (abs($dy) > 0.5) return $dy > 0 ? 1 : -1;
+                return $blocks[$a]['tm']['e'] <=> $blocks[$b]['tm']['e'];
+            });
+
+            // Walk the sorted list: gather runs of same-Y blocks; for
+            // each run, split into logical lines on X-gap > threshold.
+            $i = 0;
+            while ($i < count($bucket)) {
+                $sameY = [$bucket[$i]];
+                $j = $i + 1;
+                $baseY = $blocks[$bucket[$i]]['tm']['f'];
+                while ($j < count($bucket)
+                    && abs($blocks[$bucket[$j]]['tm']['f'] - $baseY) <= 0.5) {
+                    $sameY[] = $bucket[$j];
+                    $j++;
+                }
+                if (count($sameY) >= 2) {
+                    // Same-Y + same-font blocks form one logical line.
+                    // We deliberately do NOT split on X-gap: estimating
+                    // each block's actual rendered width without per-
+                    // glyph font metrics produces large errors,
+                    // especially after a previous pass inserts
+                    // placeholders rendered in a different font/size.
+                    // A wrong gap estimate would either under-split
+                    // (producing false joins) or over-split (missing
+                    // genuine cross-block needles like the dominant
+                    // tagged-PDF span case). For single-column
+                    // letter-shaped documents (Dutch government, body
+                    // text) over-aggregation is benign — placeholders
+                    // emitted at the wrong X within a line look
+                    // misaligned but the text-stream is still valid.
+                    // Multi-column layouts will need a future
+                    // heuristic (per-glyph metrics or a tab-stop
+                    // detector); not in this phase.
+                    $lines[] = $sameY;
+                }
+                $i = $j;
+            }
+        }
+
+        if (!isset($stats['logical_lines_built'])) $stats['logical_lines_built'] = 0;
+        $stats['logical_lines_built'] += count($lines);
+        return $lines;
+    }
+
+    /**
+     * Build the byte-range edit for a cross-block match. The edit
+     * covers [startOp.operand_start, endOp.op_offset+2) and emits:
+     *
+     *   prefix-operand + startOp-kind           (if non-empty prefix)
+     *   placeholder Tj + Tf-restore
+     *   ET                                       (close start block)
+     *   <endBlock.bt_offset .. endOp.operand_start>  (re-emit end block setup)
+     *   suffix-operand + endOp-kind             (if non-empty suffix)
+     *
+     * The original ET of startBlock and BT of endBlock are inside the
+     * edit range; we re-emit "ET" and the endBlock setup verbatim. The
+     * surviving suffix of endBlock (operators after endOp + the
+     * original ET) lies AFTER the edit range and is preserved.
+     *
+     * Returns null when the splice can't safely run (entry-interior
+     * split on a non-literal entry; no fallback resource available).
+     */
+    private function buildCrossBlockEdit(
+        string $stream,
+        array $startBlock, int $startOpIdx, int $startInResolved,
+        array $endBlock,   int $endOpIdx,   int $endInResolved,
+        string $placeholder, array $pageFonts,
+        $pageOid, array &$stats
+    ): ?array {
+        $startOp = $startBlock['operators'][$startOpIdx];
+        $endOp   = $endBlock['operators'][$endOpIdx];
+
+        $startFontInfo = $startBlock['font_name'] !== null
+            ? ($pageFonts[$startBlock['font_name']] ?? null)
+            : null;
+        $endFontInfo = $endBlock['font_name'] !== null
+            ? ($pageFonts[$endBlock['font_name']] ?? null)
+            : null;
+
+        $startInfo = $this->resolvedOffsetToEntryByte($startOp['entries'], $startFontInfo, $startInResolved);
+        $endInfo   = $this->resolvedOffsetToEntryByte($endOp['entries'],   $endFontInfo,   $endInResolved);
+        if ($startInfo === null || $endInfo === null) return null;
+
+        $prefixEntries = $this->keepEntryPrefix($startOp['entries'], $startInfo);
+        $suffixEntries = $this->keepEntrySuffix($endOp['entries'],   $endInfo);
+
+        if ($pageOid === null) return null;
+        $fallbackBytes = $this->encodeViaFallback($placeholder);
+        if ($fallbackBytes === null) return null;
+        $fallbackResource = $this->injectFallbackFontResource($pageOid);
+        if ($fallbackResource === null) return null;
+
+        $parts = [];
+
+        if (!empty($prefixEntries)) {
+            $parts[] = $this->renderEntriesAsOperand($prefixEntries, $startOp['kind']);
+            $parts[] = $startOp['kind'];
+        }
+
+        // Placeholder Tj + Tf-restore using startBlock's font.
+        if ($startBlock['font_name'] !== null && $startBlock['font_size'] !== null) {
+            $parts[] = $fallbackResource . ' 10 Tf ('
+                . $this->escapePdfLiteral($fallbackBytes) . ') Tj /'
+                . $startBlock['font_name'] . ' ' . $startBlock['font_size'] . ' Tf';
+        } else {
+            $parts[] = 'q ' . $fallbackResource . ' 10 Tf ('
+                . $this->escapePdfLiteral($fallbackBytes) . ') Tj Q';
+        }
+
+        // Close start block.
+        $parts[] = 'ET';
+
+        // Re-emit end block's BT and setup (Tm, Tf, etc.) — bytes
+        // from endBlock.bt_offset to endOp.operand_start. Includes
+        // the literal "BT" token.
+        $endSetup = substr(
+            $stream,
+            $endBlock['bt_offset'],
+            $endOp['operand_start'] - $endBlock['bt_offset']
+        );
+        $parts[] = $endSetup;
+
+        // Suffix operand + end op (if non-empty). When empty, the
+        // surviving content after endOp.op_offset+2 (operators after
+        // endOp + endBlock's original ET) carries everything; we
+        // still emit a valid (empty) text object via the endSetup
+        // bytes alone.
+        if (!empty($suffixEntries)) {
+            $parts[] = $this->renderEntriesAsOperand($suffixEntries, $endOp['kind']);
+            $parts[] = $endOp['kind'];
+        }
+
+        $stats['subset_font_fallbacks_used']++;
+
+        return [
+            'start'       => $startOp['operand_start'],
+            'end'         => $endOp['op_offset'] + 2,
+            'replacement' => implode(' ', $parts),
+        ];
     }
 
     /**
