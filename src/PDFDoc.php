@@ -1174,6 +1174,12 @@ class PDFDoc extends Buffer {
         // The Tj operand is either `(literal)` or `<hex>`.
         // Pattern captures the operand region for surgical replacement.
         $activeFont = null;
+        // Active font SIZE captured alongside the name so the fallback
+        // emission can restore both with a `/Name <size> Tf` instead of
+        // relying on q/Q (which PDF 1.7 §8.4.4 forbids inside a text
+        // object and which non-conformant renderers handle inconsistently,
+        // sometimes shifting the placeholder's rendered position).
+        $activeFontSize = null;
         $output = '';
         $pos = 0;
         $len = strlen($stream);
@@ -1203,7 +1209,7 @@ class PDFDoc extends Buffer {
 
             if ($nextOp === 'TJ') {
                 $fontInfo = ($activeFont !== null) ? ($pageFonts[$activeFont] ?? null) : null;
-                $tjResult = $this->processTjArray($stream, $next, $pos, $substitutions, $fontInfo, $pageOid, $oid, $stats);
+                $tjResult = $this->processTjArray($stream, $next, $pos, $substitutions, $fontInfo, $pageOid, $oid, $stats, $activeFont, $activeFontSize);
                 if ($tjResult !== null) {
                     [$preChunk, $replacement, $opEnd] = $tjResult;
                     $output .= $preChunk . $replacement;
@@ -1229,8 +1235,9 @@ class PDFDoc extends Buffer {
                 $tfEnd = $next + 2;
                 $windowStart = max(0, $next - 64);
                 $window = substr($stream, $windowStart, $tfEnd - $windowStart);
-                if (preg_match('#/([A-Za-z0-9_+\-]+)\s+[-+\d.]+\s+Tf\z#', $window, $m)) {
+                if (preg_match('#/([A-Za-z0-9_+\-]+)\s+([-+\d.]+)\s+Tf\z#', $window, $m)) {
                     $activeFont = $m[1];
+                    $activeFontSize = $m[2];
                 }
                 // Copy through the Tf operator unchanged.
                 $output .= substr($stream, $pos, $tfEnd - $pos);
@@ -1340,8 +1347,18 @@ class PDFDoc extends Buffer {
                         if (!isset($pendingFallbackAppend)) {
                             $pendingFallbackAppend = '';
                         }
-                        $pendingFallbackAppend .= ' q ' . $fallbackResourceName . ' 12 Tf ('
-                            . $this->escapePdfLiteral($encodedPlaceholder) . ') Tj Q';
+                        // Prefer the inline Tf-restore shape (no q/Q
+                        // inside the text object) when the active font
+                        // + size are known. Same rationale as the
+                        // TJ-array renderer above.
+                        if ($activeFont !== null && $activeFontSize !== null) {
+                            $pendingFallbackAppend .= ' ' . $fallbackResourceName . ' 10 Tf ('
+                                . $this->escapePdfLiteral($encodedPlaceholder) . ') Tj /'
+                                . $activeFont . ' ' . $activeFontSize . ' Tf';
+                        } else {
+                            $pendingFallbackAppend .= ' q ' . $fallbackResourceName . ' 10 Tf ('
+                                . $this->escapePdfLiteral($encodedPlaceholder) . ') Tj Q';
+                        }
                     } else {
                         $spliced = $this->spliceOperand(
                             $newOperandBytes, $newOperandShape, $needle, $encodedPlaceholder, $fontInfo, $stats, $oid
@@ -1412,10 +1429,15 @@ class PDFDoc extends Buffer {
      * @param int|null              $pageOid       Page owning this content stream (for fallback injection).
      * @param int                   $oid           Object id (diagnostic).
      * @param array                 $stats         Diagnostic accumulator (by-ref).
+     * @param string|null           $activeFontResource Resource name of the active Tf font (e.g. "F3"). Used to
+     *                                              restore the font with an explicit `/Name size Tf` after a
+     *                                              fallback-emitted placeholder, avoiding q/Q inside the text object.
+     * @param string|null           $activeFontSize Size string captured from the active Tf operator (e.g. "11.04").
+     *                                              Paired with $activeFontResource for the restoration Tf.
      *
      * @return array{0:string,1:string,2:int}|null
      */
-    private function processTjArray($stream, $tjPos, $copyFrom, array $substitutions, $fontInfo, $pageOid, $oid, array &$stats) {
+    private function processTjArray($stream, $tjPos, $copyFrom, array $substitutions, $fontInfo, $pageOid, $oid, array &$stats, $activeFontResource = null, $activeFontSize = null) {
         // Find the `]` immediately preceding the TJ operator (skip whitespace).
         $closeBracket = -1;
         for ($i = $tjPos - 1; $i >= 0; $i--) {
@@ -1598,6 +1620,19 @@ class PDFDoc extends Buffer {
                 ];
                 if ($tjUseFallback === true) {
                     $placeholderEntry['fallback_resource'] = $tjFallbackResourceName;
+                    // Attach the active font + size so the renderer can
+                    // restore them with an inline `/Name size Tf` after
+                    // the placeholder, avoiding q/Q inside the text
+                    // object (PDF 1.7 §8.4.4) — non-conformant
+                    // renderers reset the text matrix on Q, which
+                    // shifted placeholders away from the source word's
+                    // position. Empty when the caller couldn't capture
+                    // the active Tf (rare); renderer then falls back to
+                    // the legacy q/Q shape.
+                    if ($activeFontResource !== null && $activeFontSize !== null) {
+                        $placeholderEntry['restore_font_resource'] = $activeFontResource;
+                        $placeholderEntry['restore_font_size']     = $activeFontSize;
+                    }
                     $stats['subset_font_fallbacks_used']++;
                 }
                 $newEntries = [];
@@ -1711,10 +1746,27 @@ class PDFDoc extends Buffer {
             if (isset($group['placeholder'])) {
                 $ph = $group['placeholder'];
                 if (isset($ph['fallback_resource']) && $ph['fallback_resource'] !== null) {
-                    // Subset-font fallback: q/Q-wrap so the original
-                    // font is restored after the placeholder Tj.
-                    $parts[] = 'q ' . $ph['fallback_resource'] . ' 12 Tf ('
-                        . $this->escapePdfLiteral($ph['bytes']) . ') Tj Q';
+                    // Spec-compliant inline font switch: change to
+                    // Helvetica for the placeholder Tj, then restore
+                    // the active font + size with another Tf. Avoids
+                    // q/Q inside the text object (PDF 1.7 §8.4.4
+                    // forbids those operators between BT/ET; some
+                    // renderers honor the spec by resetting the text
+                    // matrix on Q, which visually shifts the
+                    // placeholder away from the source word).
+                    if (isset($ph['restore_font_resource'], $ph['restore_font_size'])) {
+                        $parts[] = $ph['fallback_resource'] . ' 10 Tf ('
+                            . $this->escapePdfLiteral($ph['bytes']) . ') Tj /'
+                            . $ph['restore_font_resource'] . ' '
+                            . $ph['restore_font_size'] . ' Tf';
+                    } else {
+                        // Caller didn't supply the restore info — fall
+                        // back to the legacy q/Q shape rather than
+                        // leaving the document in Helvetica for all
+                        // subsequent text in this BT/ET block.
+                        $parts[] = 'q ' . $ph['fallback_resource'] . ' 10 Tf ('
+                            . $this->escapePdfLiteral($ph['bytes']) . ') Tj Q';
+                    }
                 } else {
                     $parts[] = $this->renderTjFragment([
                         'kind'  => 'text',
