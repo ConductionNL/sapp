@@ -1914,6 +1914,241 @@ class PDFDoc extends Buffer {
     }
 
     /**
+     * Parse a decoded content stream into a structured model of BT/ET
+     * text blocks — the foundation for cross-operator and cross-BT/ET
+     * needle matching planned by `feat-cross-bt-et-matching`. The model
+     * is READ-ONLY: this method does not mutate the stream and is NOT
+     * yet wired into the matching path; it exists so the upcoming phases
+     * have a stable shape to build on.
+     *
+     * Each returned block records:
+     *   - bt_offset, et_offset: byte offsets of the literal `BT`/`ET`
+     *     tokens (operator-position, not surrounding whitespace).
+     *   - font_name, font_size: the active Tf at the start of the block.
+     *     Font state carries across BT/ET (it's part of the graphics
+     *     state per PDF 1.7 §8.4); the parser tracks Tf operators both
+     *     inside and outside text objects and snapshots the values at
+     *     each BT. Mid-block Tf changes update the snapshot in place
+     *     so later operators inside the same block see the new font.
+     *   - tm: the effective text matrix (a,b,c,d,e,f) after the most
+     *     recent Tm operator inside the block. Td/T* are NOT honoured
+     *     yet (D3 — Word and modern producers nearly always emit Tm
+     *     directly). Defaults to identity (1,0,0,1,0,0) when no Tm
+     *     is seen.
+     *   - operators: ordered list of Tj/TJ operators with byte offsets,
+     *     parsed entries (same shape as parseTjArrayContent for TJ; a
+     *     single synthetic text-entry for Tj), and resolved UTF-8 text.
+     *
+     * Implementation: scans via findNextOperator (string-state-aware)
+     * so phantom tokens inside string literals never trigger false
+     * block boundaries. Operand parsing reuses parseTjArrayContent +
+     * findTjOperand + resolveOperandToUnicode so resolved_text matches
+     * what the existing matcher sees today.
+     *
+     * @param string $stream    Decoded content stream bytes.
+     * @param array  $pageFonts Resource-name → font-info map for the
+     *                          owning page (from buildFontContext()).
+     *
+     * @return array<int, array{bt_offset:int,et_offset:int,font_name:?string,font_size:?string,tm:array<string,float>,operators:array<int,array<string,mixed>>}>
+     *
+     * @spec openspec/changes/feat-cross-bt-et-matching/design.md (D1, D3-D5)
+     */
+    private function parseContentStreamModel($stream, array $pageFonts): array
+    {
+        $blocks = [];
+        $activeFontName = null;
+        $activeFontSize = null;
+        $pos = 0;
+        $len = strlen($stream);
+
+        while ($pos < $len) {
+            $btPos = $this->findNextOperator($stream, $pos, 'BT');
+            if ($btPos < 0) {
+                // No more text objects. Tf operators in [pos, len) only
+                // affect a (non-existent) later block; ignore them.
+                break;
+            }
+            // Tf operators in [pos, btPos] update the active font for
+            // this and subsequent blocks (Tf is graphics state).
+            $this->applyTfInRange($stream, $pos, $btPos, $activeFontName, $activeFontSize);
+
+            $etPos = $this->findNextOperator($stream, $btPos + 2, 'ET');
+            if ($etPos < 0) {
+                // Unterminated text object. The existing linear walker
+                // still emits these bytes verbatim; we just don't model
+                // them.
+                break;
+            }
+
+            $blockFontName = $activeFontName;
+            $blockFontSize = $activeFontSize;
+            $tm = ['a' => 1.0, 'b' => 0.0, 'c' => 0.0,
+                   'd' => 1.0, 'e' => 0.0, 'f' => 0.0];
+            $operators = [];
+
+            $innerPos = $btPos + 2;
+            while ($innerPos < $etPos) {
+                $candidates = [];
+                foreach (['Tj', 'TJ', 'Tf', 'Tm'] as $op) {
+                    $opPos = $this->findNextOperator($stream, $innerPos, $op);
+                    if ($opPos >= 0 && $opPos < $etPos) {
+                        $candidates[] = [$opPos, $op];
+                    }
+                }
+                if (count($candidates) === 0) break;
+                usort($candidates, function ($a, $b) { return $a[0] - $b[0]; });
+                [$opPos, $opName] = $candidates[0];
+
+                if ($opName === 'Tf') {
+                    $windowStart = max($innerPos, $opPos - 64);
+                    $window = substr($stream, $windowStart, $opPos + 2 - $windowStart);
+                    if (preg_match('#/([A-Za-z0-9_+\-]+)\s+([-+\d.]+)\s+Tf\z#', $window, $m)) {
+                        $blockFontName = $m[1];
+                        $blockFontSize = $m[2];
+                        // Mirror to the cross-block running state so the
+                        // next block sees the update too.
+                        $activeFontName = $m[1];
+                        $activeFontSize = $m[2];
+                    }
+                    $innerPos = $opPos + 2;
+                    continue;
+                }
+
+                if ($opName === 'Tm') {
+                    // Six floats preceding `Tm`. Last Tm in the block
+                    // wins — Word emits exactly one per BT/ET, but the
+                    // PDF spec permits multiple and last-wins matches
+                    // what readers do.
+                    $windowStart = max($innerPos, $opPos - 96);
+                    $window = substr($stream, $windowStart, $opPos + 2 - $windowStart);
+                    if (preg_match(
+                        '#([-+\d.]+)\s+([-+\d.]+)\s+([-+\d.]+)\s+([-+\d.]+)\s+([-+\d.]+)\s+([-+\d.]+)\s+Tm\z#',
+                        $window, $m
+                    )) {
+                        $tm = [
+                            'a' => (float) $m[1], 'b' => (float) $m[2], 'c' => (float) $m[3],
+                            'd' => (float) $m[4], 'e' => (float) $m[5], 'f' => (float) $m[6],
+                        ];
+                    }
+                    $innerPos = $opPos + 2;
+                    continue;
+                }
+
+                if ($opName === 'TJ') {
+                    // Find `]` immediately preceding TJ (skip whitespace
+                    // per processTjArray's existing pattern), then the
+                    // matching `[`. PDF 1.7 §9.4.3 forbids nested arrays
+                    // inside a TJ operand so a depth-1 backward scan
+                    // suffices.
+                    $closeBracket = -1;
+                    for ($i = $opPos - 1; $i >= $innerPos; $i--) {
+                        $c = $stream[$i];
+                        if (preg_match('/\s/', $c)) continue;
+                        if ($c === ']') { $closeBracket = $i; break; }
+                        break;
+                    }
+                    if ($closeBracket < 0) { $innerPos = $opPos + 2; continue; }
+
+                    $openBracket = -1;
+                    for ($i = $closeBracket - 1; $i >= $innerPos; $i--) {
+                        if ($stream[$i] === '[') { $openBracket = $i; break; }
+                        if ($stream[$i] === ']') break;
+                    }
+                    if ($openBracket < 0) { $innerPos = $opPos + 2; continue; }
+
+                    $arrayContent = substr($stream, $openBracket + 1, $closeBracket - $openBracket - 1);
+                    $entries = $this->parseTjArrayContent($arrayContent);
+                    if ($entries !== null) {
+                        $fontInfo = $blockFontName !== null ? ($pageFonts[$blockFontName] ?? null) : null;
+                        $resolved = '';
+                        foreach ($entries as $entry) {
+                            if ($entry['kind'] !== 'text') continue;
+                            $resolved .= $this->resolveOperandToUnicode(
+                                $entry['bytes'], $entry['shape'], $fontInfo
+                            );
+                        }
+                        $operators[] = [
+                            'kind'          => 'TJ',
+                            'op_offset'     => $opPos,
+                            'operand_start' => $openBracket,
+                            'operand_end'   => $closeBracket + 1,
+                            'entries'       => $entries,
+                            'resolved_text' => $resolved,
+                        ];
+                    }
+                    $innerPos = $opPos + 2;
+                    continue;
+                }
+
+                // Tj
+                $operandInfo = $this->findTjOperand($stream, $opPos);
+                if ($operandInfo !== null) {
+                    [$operandStart, $operandEnd, $operandBytes, $shape] = $operandInfo;
+                    $fontInfo = $blockFontName !== null ? ($pageFonts[$blockFontName] ?? null) : null;
+                    $resolved = $this->resolveOperandToUnicode($operandBytes, $shape, $fontInfo);
+                    $operators[] = [
+                        'kind'          => 'Tj',
+                        'op_offset'     => $opPos,
+                        'operand_start' => $operandStart,
+                        'operand_end'   => $operandEnd,
+                        'entries'       => [[
+                            'kind'  => 'text',
+                            'bytes' => $operandBytes,
+                            'shape' => $shape,
+                        ]],
+                        'resolved_text' => $resolved,
+                    ];
+                }
+                $innerPos = $opPos + 2;
+            }
+
+            $blocks[] = [
+                'bt_offset' => $btPos,
+                'et_offset' => $etPos,
+                'font_name' => $blockFontName,
+                'font_size' => $blockFontSize,
+                'tm'        => $tm,
+                'operators' => $operators,
+            ];
+
+            $pos = $etPos + 2;
+        }
+
+        return $blocks;
+    }
+
+    /**
+     * Scan [start, end) for `Tf` operators and update the by-reference
+     * active-font name/size to the last Tf in the range. Used by
+     * parseContentStreamModel to thread font state across BT/ET gaps.
+     *
+     * @param string  $stream
+     * @param int     $start          Inclusive byte offset.
+     * @param int     $end            Exclusive byte offset.
+     * @param ?string $activeFontName By-reference; updated when a Tf is found.
+     * @param ?string $activeFontSize By-reference; updated when a Tf is found.
+     *
+     * @return void
+     *
+     * @spec openspec/changes/feat-cross-bt-et-matching/design.md (D4)
+     */
+    private function applyTfInRange($stream, $start, $end, &$activeFontName, &$activeFontSize): void
+    {
+        $pos = $start;
+        while ($pos < $end) {
+            $tfPos = $this->findNextOperator($stream, $pos, 'Tf');
+            if ($tfPos < 0 || $tfPos >= $end) return;
+            $windowStart = max($pos, $tfPos - 64);
+            $window = substr($stream, $windowStart, $tfPos + 2 - $windowStart);
+            if (preg_match('#/([A-Za-z0-9_+\-]+)\s+([-+\d.]+)\s+Tf\z#', $window, $m)) {
+                $activeFontName = $m[1];
+                $activeFontSize = $m[2];
+            }
+            $pos = $tfPos + 2;
+        }
+    }
+
+    /**
      * Build a per-content-stream font context by walking the page tree.
      *
      * For each page: resolve /Resources/Font[name] entries to font
