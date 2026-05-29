@@ -910,6 +910,7 @@ class PDFDoc extends Buffer {
             'contents_array_pages'       => [],
             'tj_arrays_modified'         => 0,
             'subset_font_fallbacks_used' => 0,
+            'cross_operator_matches'     => 0,
             'rejected_substitutions'     => $rejectedSubstitutions,
         ];
 
@@ -1393,6 +1394,16 @@ class PDFDoc extends Buffer {
             }
             $pos = $opEnd;
         }
+
+        // Phase 2 (cross-bt-et-matching): run the cross-operator post-pass
+        // on the linear matcher's output. Catches needles whose text spans
+        // multiple Tj/TJ operators within a single BT/ET — the linear
+        // matcher above sees one operator at a time and so cannot find
+        // these. The post-pass is no-op when no multi-operator block has a
+        // cross-op needle match.
+        $output = $this->applyCrossOperatorReplacements(
+            $output, $substitutions, $pageFonts, $pageOid, $oid, $stats
+        );
 
         return $output;
     }
@@ -2146,6 +2157,396 @@ class PDFDoc extends Buffer {
             }
             $pos = $tfPos + 2;
         }
+    }
+
+    /**
+     * Phase 2 (cross-bt-et-matching): post-pass that finds needles whose
+     * text spans multiple Tj/TJ operators within a single BT/ET text
+     * object. The linear matcher in replaceInContentStream sees one
+     * operator at a time and so misses these; this pass uses
+     * parseContentStreamModel to build a per-block concatenated text
+     * and matches across operator boundaries.
+     *
+     * Wired to run AFTER the linear matcher so it only handles what the
+     * linear matcher could not. Cross-BT/ET matching (needles spanning
+     * separate text objects) is reserved for Phase 3.
+     *
+     * Splice shape per match:
+     *   - startOp's operand is truncated to its pre-match prefix
+     *   - operators fully inside the match span are dropped
+     *   - endOp's operand is truncated to its post-match suffix
+     *   - placeholder is emitted inline between them as
+     *     `/F-fb-anonym 10 Tf (placeholder) Tj /<font> <size> Tf`
+     *     (or q/Q-wrapped when the active font/size are unknown)
+     *
+     * Safe-splice guard: a match start or end that lands in the
+     * interior of a non-literal entry (hex/CID where one byte may
+     * resolve to multiple unicode codepoints) is rejected — the match
+     * is skipped rather than mis-spliced.
+     *
+     * @param string $stream        Decoded content stream bytes (post-linear-pass).
+     * @param array  $substitutions needle → placeholder
+     * @param array  $pageFonts     Font resource map for the page.
+     * @param ?int   $pageOid       Page object id (for fallback font injection).
+     * @param int    $oid           Object id (diagnostic).
+     * @param array  $stats         Diagnostic accumulator (by-ref).
+     *
+     * @return string Possibly-modified stream bytes.
+     *
+     * @spec openspec/changes/feat-cross-bt-et-matching/design.md (D2, D6)
+     */
+    private function applyCrossOperatorReplacements(
+        string $stream, array $substitutions, array $pageFonts,
+        $pageOid, int $oid, array &$stats
+    ): string {
+        if (count($substitutions) === 0) return $stream;
+        if (strpos($stream, 'BT') === false) return $stream;
+
+        $blocks = $this->parseContentStreamModel($stream, $pageFonts);
+        if (empty($blocks)) return $stream;
+
+        // Collect edits as {start, end, replacement}. Applied in REVERSE
+        // offset order at the end so earlier offsets stay valid.
+        $edits = [];
+
+        foreach ($blocks as $block) {
+            if (count($block['operators']) < 2) continue;
+
+            $fontInfo = $block['font_name'] !== null
+                ? ($pageFonts[$block['font_name']] ?? null)
+                : null;
+
+            // Build per-op text spans in the concatenated block text.
+            $concat = '';
+            $opSpans = [];  // opIdx => [start, end] in text-byte offsets
+            foreach ($block['operators'] as $opIdx => $op) {
+                $opStart = strlen($concat);
+                $concat .= $op['resolved_text'];
+                $opSpans[$opIdx] = ['start' => $opStart, 'end' => strlen($concat)];
+            }
+            if ($concat === '') continue;
+
+            foreach ($substitutions as $needle => $placeholder) {
+                if ($needle === '') continue;
+                if (strlen($needle) > strlen($concat)) continue;
+
+                $searchFrom = 0;
+                while (true) {
+                    $matchPos = strpos($concat, $needle, $searchFrom);
+                    if ($matchPos === false) break;
+                    $matchEnd = $matchPos + strlen($needle);
+
+                    // Identify start/end operators
+                    $startOpIdx = null;
+                    $endOpIdx = null;
+                    foreach ($opSpans as $idx => $span) {
+                        if ($startOpIdx === null
+                            && $matchPos >= $span['start']
+                            && $matchPos < $span['end']) {
+                            $startOpIdx = $idx;
+                        }
+                        if ($matchEnd > $span['start']
+                            && $matchEnd <= $span['end']) {
+                            $endOpIdx = $idx;
+                            break;
+                        }
+                    }
+                    if ($startOpIdx === null || $endOpIdx === null) {
+                        // Should not happen for an in-range match; defensive.
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+                    if ($startOpIdx === $endOpIdx) {
+                        // Single-operator match — handled by the linear
+                        // matcher upstream; nothing for cross-op to do.
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    $edit = $this->buildCrossOpEdit(
+                        $block, $startOpIdx, $matchPos - $opSpans[$startOpIdx]['start'],
+                        $endOpIdx, $matchEnd - $opSpans[$endOpIdx]['start'],
+                        $placeholder, $fontInfo, $pageOid, $stats
+                    );
+
+                    if ($edit === null) {
+                        // Skipped — entry interior on a non-literal, or
+                        // fallback unavailable. Move past this position
+                        // so we don't loop on the same match.
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    $edits[] = $edit;
+                    if (!isset($stats['replacements_per_needle'][$needle])) {
+                        $stats['replacements_per_needle'][$needle] = 0;
+                    }
+                    $stats['replacements_per_needle'][$needle]++;
+                    if (!isset($stats['cross_operator_matches'])) {
+                        $stats['cross_operator_matches'] = 0;
+                    }
+                    $stats['cross_operator_matches']++;
+
+                    // Continue scanning past the match. The edit list
+                    // is byte-range based and we don't mutate $concat,
+                    // so subsequent matches against $concat use the
+                    // pre-edit string — fine because each match yields
+                    // its own non-overlapping byte-range edit.
+                    $searchFrom = $matchEnd;
+                }
+            }
+        }
+
+        if (empty($edits)) return $stream;
+
+        // Apply edits in REVERSE offset order so earlier offsets remain
+        // valid across the substr_replace.
+        usort($edits, function ($a, $b) { return $b['start'] - $a['start']; });
+        foreach ($edits as $e) {
+            $stream = substr($stream, 0, $e['start'])
+                . $e['replacement']
+                . substr($stream, $e['end']);
+        }
+        return $stream;
+    }
+
+    /**
+     * Build a single byte-range edit for a cross-operator match within
+     * one BT/ET block. The edit replaces bytes [startOp.operand_start,
+     * endOp.op_offset+2) with the new operator sequence.
+     *
+     * Returns null when the match can't be safely spliced (non-literal
+     * entry interior, missing fallback resource, missing pageOid).
+     *
+     * @param array  $block             BTBlock from parseContentStreamModel
+     * @param int    $startOpIdx        Index of the operator containing match start
+     * @param int    $startInResolved   Byte offset of match start within startOp.resolved_text
+     * @param int    $endOpIdx          Index of the operator containing match end
+     * @param int    $endInResolved     Byte offset of match end within endOp.resolved_text
+     * @param string $placeholder       UTF-8 placeholder text (e.g. "[PERSON: 3]")
+     * @param ?array $fontInfo          Active font info for the block
+     * @param ?int   $pageOid           Page object id
+     * @param array  $stats             Diagnostic accumulator (by-ref)
+     *
+     * @return array{start:int,end:int,replacement:string}|null
+     */
+    private function buildCrossOpEdit(
+        array $block, int $startOpIdx, int $startInResolved,
+        int $endOpIdx, int $endInResolved,
+        string $placeholder, $fontInfo,
+        $pageOid, array &$stats
+    ): ?array {
+        $startOp = $block['operators'][$startOpIdx];
+        $endOp   = $block['operators'][$endOpIdx];
+
+        // Resolve text-offset → (entry, byte-in-entry) for both ends.
+        $startInfo = $this->resolvedOffsetToEntryByte($startOp['entries'], $fontInfo, $startInResolved);
+        $endInfo   = $this->resolvedOffsetToEntryByte($endOp['entries'],   $fontInfo, $endInResolved);
+        if ($startInfo === null || $endInfo === null) {
+            return null;
+        }
+
+        // Compute the surviving prefix entries for startOp and suffix
+        // entries for endOp.
+        $prefixEntries = $this->keepEntryPrefix($startOp['entries'], $startInfo);
+        $suffixEntries = $this->keepEntrySuffix($endOp['entries'],   $endInfo);
+
+        // Encode the placeholder via the Helvetica fallback. Cross-op
+        // splices always use the fallback path (same rationale as the
+        // intra-block emission: subset-font glyph coverage is unreliable
+        // and the fallback gives us the bracket/digit/punct guarantees).
+        if ($pageOid === null) return null;
+        $fallbackBytes = $this->encodeViaFallback($placeholder);
+        if ($fallbackBytes === null) return null;
+        $fallbackResource = $this->injectFallbackFontResource($pageOid);
+        if ($fallbackResource === null) return null;
+
+        // Assemble the replacement: [prefix-operand prefix-op] placeholder [suffix-operand suffix-op]
+        $parts = [];
+
+        if (!empty($prefixEntries)) {
+            $parts[] = $this->renderEntriesAsOperand($prefixEntries, $startOp['kind']);
+            $parts[] = $startOp['kind'];
+        }
+
+        // Placeholder Tj — Tf-restore shape when active font is known,
+        // q/Q wrap otherwise. Matches the existing intra-block emission
+        // contract introduced in commit 3eb1487.
+        if ($block['font_name'] !== null && $block['font_size'] !== null) {
+            $parts[] = $fallbackResource . ' 10 Tf ('
+                . $this->escapePdfLiteral($fallbackBytes) . ') Tj /'
+                . $block['font_name'] . ' ' . $block['font_size'] . ' Tf';
+        } else {
+            $parts[] = 'q ' . $fallbackResource . ' 10 Tf ('
+                . $this->escapePdfLiteral($fallbackBytes) . ') Tj Q';
+        }
+
+        if (!empty($suffixEntries)) {
+            $parts[] = $this->renderEntriesAsOperand($suffixEntries, $endOp['kind']);
+            $parts[] = $endOp['kind'];
+        }
+
+        $stats['subset_font_fallbacks_used']++;
+
+        return [
+            'start'       => $startOp['operand_start'],
+            'end'         => $endOp['op_offset'] + 2,
+            'replacement' => implode(' ', $parts),
+        ];
+    }
+
+    /**
+     * Translate a text-byte offset within an operator's resolved_text
+     * to (entry index, byte offset within that entry's raw bytes).
+     *
+     * Returns null when the offset lands in the interior of an entry
+     * whose raw bytes don't map 1:1 to resolved-text bytes — i.e. hex
+     * fragments or simple-font fragments with multi-byte UTF-8 codepoints
+     * resulting from the active encoding. The caller treats null as
+     * "skip the match" (same guard as the intra-TJ literal-split logic
+     * in processTjArray).
+     *
+     * Boundary offsets (`textOffset === sum of preceding entry text
+     * lengths`) are always allowed and reported with byte_in_entry=0
+     * or =strlen(entry.bytes), letting the caller keep/drop the whole
+     * entry without splitting.
+     *
+     * @param array  $entries     Operator entries (parseTjArrayContent shape).
+     * @param ?array $fontInfo    Active font info; null = ASCII passthrough.
+     * @param int    $textOffset  Byte offset within the resolved text.
+     *
+     * @return array{entry_idx:int,byte_in_entry:int}|null
+     */
+    private function resolvedOffsetToEntryByte(array $entries, $fontInfo, int $textOffset): ?array
+    {
+        $accum = 0;
+        foreach ($entries as $idx => $entry) {
+            if ($entry['kind'] !== 'text') continue;
+            $resolved = $this->resolveOperandToUnicode(
+                $entry['bytes'], $entry['shape'], $fontInfo
+            );
+            $entryTextLen = strlen($resolved);
+
+            if ($textOffset === $accum) {
+                return ['entry_idx' => $idx, 'byte_in_entry' => 0];
+            }
+            if ($textOffset < $accum + $entryTextLen) {
+                // Interior of this entry. Safe to split only if the
+                // entry is literal-shape AND raw bytes map 1:1 to
+                // resolved bytes (no encoding expansion).
+                if ($entry['shape'] !== 'literal'
+                    || strlen($entry['bytes']) !== $entryTextLen) {
+                    return null;
+                }
+                return [
+                    'entry_idx'     => $idx,
+                    'byte_in_entry' => $textOffset - $accum,
+                ];
+            }
+            if ($textOffset === $accum + $entryTextLen) {
+                return [
+                    'entry_idx'     => $idx,
+                    'byte_in_entry' => strlen($entry['bytes']),
+                ];
+            }
+            $accum += $entryTextLen;
+        }
+        return null;
+    }
+
+    /**
+     * Return the subset of entries that lies BEFORE a cut point — the
+     * cut entry is truncated to its head bytes. Used when splicing the
+     * pre-match prefix of an operator's operand.
+     *
+     * @param array $entries Original entries.
+     * @param array $cut     {entry_idx, byte_in_entry} from resolvedOffsetToEntryByte.
+     *
+     * @return array<int, array> Surviving entries (possibly empty).
+     */
+    private function keepEntryPrefix(array $entries, array $cut): array
+    {
+        $idx = $cut['entry_idx'];
+        $byteInEntry = $cut['byte_in_entry'];
+
+        $kept = [];
+        foreach ($entries as $i => $entry) {
+            if ($i < $idx) {
+                $kept[] = $entry;
+                continue;
+            }
+            if ($i === $idx && $entry['kind'] === 'text' && $byteInEntry > 0) {
+                $kept[] = [
+                    'kind'  => 'text',
+                    'bytes' => substr($entry['bytes'], 0, $byteInEntry),
+                    'shape' => $entry['shape'],
+                ];
+            }
+            // Drop entries at or after the cut (or entries inside the
+            // match range but BEFORE byte_in_entry=0 boundary).
+            break;
+        }
+        return $kept;
+    }
+
+    /**
+     * Symmetric to keepEntryPrefix: return the subset of entries that
+     * lies AFTER the cut point — the cut entry is truncated to its tail
+     * bytes. Used when splicing the post-match suffix of an operator's
+     * operand.
+     *
+     * @param array $entries Original entries.
+     * @param array $cut     {entry_idx, byte_in_entry} from resolvedOffsetToEntryByte.
+     *
+     * @return array<int, array> Surviving entries (possibly empty).
+     */
+    private function keepEntrySuffix(array $entries, array $cut): array
+    {
+        $idx = $cut['entry_idx'];
+        $byteInEntry = $cut['byte_in_entry'];
+
+        $kept = [];
+        $started = false;
+        foreach ($entries as $i => $entry) {
+            if ($i < $idx) continue;
+            if ($i === $idx) {
+                if ($entry['kind'] === 'text'
+                    && $byteInEntry < strlen($entry['bytes'])) {
+                    $kept[] = [
+                        'kind'  => 'text',
+                        'bytes' => substr($entry['bytes'], $byteInEntry),
+                        'shape' => $entry['shape'],
+                    ];
+                }
+                $started = true;
+                continue;
+            }
+            if ($started) {
+                $kept[] = $entry;
+            }
+        }
+        return $kept;
+    }
+
+    /**
+     * Render a list of entries back to the operand-bytes for a Tj or
+     * TJ operator. For TJ we reuse renderTjArray; for Tj we build a
+     * single `(literal)` or `<hex>` operand from the single entry.
+     *
+     * @param array  $entries Entries to render (may be empty).
+     * @param string $kind    'Tj' or 'TJ' — original operator kind.
+     *
+     * @return string Operand-bytes (e.g. `[(foo) -3 (bar)]` for TJ).
+     */
+    private function renderEntriesAsOperand(array $entries, string $kind): string
+    {
+        if ($kind === 'TJ') {
+            return $this->renderTjArray($entries);
+        }
+        // Tj: expect at most one text entry.
+        if (empty($entries)) return '()';
+        $entry = $entries[0];
+        return $this->renderTjFragment($entry);
     }
 
     /**
