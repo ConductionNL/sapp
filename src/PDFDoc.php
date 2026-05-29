@@ -1275,20 +1275,37 @@ class PDFDoc extends Buffer {
                     continue;
                 }
 
-                // Encode the placeholder back through the active font.
-                $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
+                // Prefer the Helvetica fallback (q/Q-wrapped, PR #08) over
+                // the active-font encoding. The active font is almost
+                // always a subset font that only contains glyphs for
+                // characters used in the source document — placeholders
+                // contain characters (e.g. `[`, `]`) that the source
+                // typically doesn't use, so `encodeUnicodeViaFont` would
+                // emit bytes whose glyphs the font then can't render
+                // (.notdef shows up as a blank or square). Fallback
+                // guarantees a base font with the full WinAnsi glyph
+                // set, makes the placeholder visually distinct, and
+                // lets surrounding text flow past as overflow (q/Q
+                // doesn't restore the text matrix, so the advance
+                // naturally pushes following text right).
+                $encodedPlaceholder = null;
                 $useFallback = false;
                 $fallbackResourceName = null;
-                if ($encodedPlaceholder === null) {
-                    // Active font miss — try the Helvetica fallback (PR #08).
+                if ($pageOid !== null) {
                     $fallbackBytes = $this->encodeViaFallback($placeholder);
-                    if ($fallbackBytes !== null && $pageOid !== null) {
+                    if ($fallbackBytes !== null) {
                         $fallbackResourceName = $this->injectFallbackFontResource($pageOid);
                         if ($fallbackResourceName !== null) {
                             $encodedPlaceholder = $fallbackBytes;
                             $useFallback = true;
                         }
                     }
+                }
+                if ($encodedPlaceholder === null) {
+                    // No fallback available (no pageOid, or WinAnsi
+                    // can't encode the placeholder, or fallback resource
+                    // injection failed) — fall back to the active font.
+                    $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
                     if ($encodedPlaceholder === null) {
                         $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
                         $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
@@ -1530,22 +1547,28 @@ class PDFDoc extends Buffer {
                 if ($splitMismatch) continue;
                 if ($startFragIdx < 0 || $endFragIdx < 0) continue;
 
-                // Encode the placeholder via the active font's forward
-                // map. If that fails, try the Helvetica subset-font
-                // fallback (q/Q-wrapped) and tag the placeholder so the
-                // renderer emits the fallback shape.
+                // Prefer the Helvetica fallback (q/Q-wrapped) over the
+                // active-font encoding — same reasoning as the Tj-direct
+                // path above. Subset fonts almost never carry the
+                // bracket/punctuation glyphs the placeholder needs, and
+                // rendering via the fallback also lets surrounding text
+                // overflow naturally past the placeholder rather than
+                // visually compressing into the source word's advance.
                 $tjUseFallback = false;
                 $tjFallbackResourceName = null;
-                $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
-                if ($encodedPlaceholder === null) {
+                $encodedPlaceholder = null;
+                if ($pageOid !== null) {
                     $fallbackBytes = $this->encodeViaFallback($placeholder);
-                    if ($fallbackBytes !== null && $pageOid !== null) {
+                    if ($fallbackBytes !== null) {
                         $tjFallbackResourceName = $this->injectFallbackFontResource($pageOid);
                         if ($tjFallbackResourceName !== null) {
                             $encodedPlaceholder = $fallbackBytes;
                             $tjUseFallback = true;
                         }
                     }
+                }
+                if ($encodedPlaceholder === null) {
+                    $encodedPlaceholder = $this->encodeUnicodeViaFont($placeholder, $fontInfo);
                     if ($encodedPlaceholder === null) {
                         $baseFont = $fontInfo['baseFont'] ?? '(unknown)';
                         $stats['font_encoding_misses'][$oid][$needle] = $baseFont;
@@ -1877,16 +1900,28 @@ class PDFDoc extends Buffer {
                 $refs = method_exists($contentsValue, 'get_object_referenced')
                     ? $contentsValue->get_object_referenced()
                     : false;
-                if ($refs === false) {
-                    // Single reference shape (PDFValueReference).
-                    $contentObj = $this->get_indirect_object($contentsValue);
-                    if (is_object($contentObj) && method_exists($contentObj, 'get_oid')) {
-                        $contentOids[] = $contentObj->get_oid();
-                    }
-                } elseif (is_array($refs)) {
+                if (is_array($refs)) {
                     $isArrayContents = (count($refs) > 1);
                     foreach ($refs as $ref) {
                         $contentOids[] = (int) $ref;
+                    }
+                } elseif (is_int($refs)
+                    || (is_string($refs) && ctype_digit($refs))) {
+                    // PDFValueSimple's `get_object_referenced()` returns
+                    // the bare integer OID for a single `N 0 R`
+                    // reference (the common Word-PDF shape) — neither
+                    // `false` nor an array. The original branching
+                    // missed this case, leaving streamToPage empty and
+                    // making pageOid null for every content stream
+                    // (which in turn prevented Helvetica-fallback
+                    // injection for placeholders).
+                    $contentOids[] = (int) $refs;
+                } elseif ($refs === false) {
+                    // Older PDFValueReference shape: resolve via
+                    // get_indirect_object as a last resort.
+                    $contentObj = $this->get_indirect_object($contentsValue);
+                    if (is_object($contentObj) && method_exists($contentObj, 'get_oid')) {
+                        $contentOids[] = $contentObj->get_oid();
                     }
                 }
             }
