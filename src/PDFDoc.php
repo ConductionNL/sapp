@@ -2537,8 +2537,26 @@ class PDFDoc extends Buffer {
             // Update the trailer
             $this->_pdf_trailer_object['Size'] = $this->_max_oid + 1;
 
-            if ($rebuild === false)
+            if ($rebuild === false) {
                 $this->_pdf_trailer_object['Prev'] = $this->_xref_position;
+            } else {
+                // Rebuilding: drop pointers to previous xref tables. The
+                // rebuilt output is a single-revision file by construction,
+                // so carrying /Prev (or /XRefStm from a hybrid input) over
+                // from the source trailer leaves the new file pointing
+                // into a revision chain that no longer exists in the new
+                // buffer. Any later PDFDoc::from_string() on our own
+                // output then trips ValueError at PDFUtilFnc:266 when
+                // get_xref_1_4 recurses down /Prev past EOF. Mirrors the
+                // equivalent unset already present in the 1.5 xref-stream
+                // branch above.
+                if (isset($this->_pdf_trailer_object['Prev'])) {
+                    unset($this->_pdf_trailer_object['Prev']);
+                }
+                if (isset($this->_pdf_trailer_object['XRefStm'])) {
+                    unset($this->_pdf_trailer_object['XRefStm']);
+                }
+            }
 
             // Not needed to generate new IDs, as in metadata the IDs may be set
             // $ID1 = md5("" . (new \DateTime())->getTimestamp() . "-" . $this->_xref_position . $xref_content);
