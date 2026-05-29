@@ -1457,22 +1457,72 @@ class PDFDoc extends Buffer {
 
                 $startFragIdx = -1;
                 $endFragIdx = -1;
+                // When a needle's start or end lands in the interior of a
+                // single literal fragment (Word's PDF output packs each
+                // kerning group as a multi-char literal like `(Aa)(n)(we)
+                // (z)(ig)` — a needle ending mid-fragment used to bail
+                // here as `cid_split_mismatch`), we split the fragment.
+                // The matched portion stays in the splice; the unmatched
+                // head/tail is preserved as a new sibling text entry.
+                // Hex/CID fragments still bail — splitting them safely
+                // requires CMap-aware width arithmetic that the simple
+                // byte slice below doesn't cover.
+                $startHeadBytes = '';
+                $endTailBytes = '';
                 $accum = 0;
                 $splitMismatch = false;
                 foreach ($fragmentIndices as $fragIdx) {
                     $fragStart = $accum;
-                    $fragEnd = $accum + strlen($fragmentTexts[$fragIdx]);
-                    if ($fragStart === $matchPos) $startFragIdx = $fragIdx;
-                    if ($fragEnd === $matchEnd) $endFragIdx = $fragIdx;
-                    if ($fragStart < $matchPos && $fragEnd > $matchPos) {
-                        // Match start lands in fragment interior.
-                        $stats['cid_split_mismatch'][$oid][$needle] = $fragStart;
-                        $splitMismatch = true;
-                        break;
+                    $fragText = $fragmentTexts[$fragIdx];
+                    $fragEnd = $accum + strlen($fragText);
+                    $entry = $entries[$fragIdx];
+                    if ($fragStart === $matchPos) {
+                        $startFragIdx = $fragIdx;
+                    } elseif ($fragStart < $matchPos && $fragEnd > $matchPos) {
+                        // Match start interior to this fragment.
+                        if ($entry['shape'] !== 'literal'
+                            || strlen($entry['bytes']) !== strlen($fragText)) {
+                            // Hex shape, or simple-font encoding where
+                            // raw bytes don't map 1:1 to resolved bytes
+                            // (multi-byte UTF-8 codepoints, ligature
+                            // CMap entries). Conservative bail.
+                            $stats['cid_split_mismatch'][$oid][$needle] = $fragStart;
+                            $splitMismatch = true;
+                            break;
+                        }
+                        $headLen = $matchPos - $fragStart;
+                        $startHeadBytes = substr($entry['bytes'], 0, $headLen);
+                        // Truncate the start fragment in-place to the
+                        // matched suffix; the head bytes will be re-
+                        // inserted as a new entry during the splice.
+                        $entries[$fragIdx]['bytes'] = substr($entry['bytes'], $headLen);
+                        $startFragIdx = $fragIdx;
                     }
-                    if ($fragStart < $matchEnd && $fragEnd > $matchEnd) {
-                        $stats['cid_split_mismatch'][$oid][$needle] = $fragEnd;
-                        $splitMismatch = true;
+                    if ($fragEnd === $matchEnd) {
+                        $endFragIdx = $fragIdx;
+                    } elseif ($fragStart < $matchEnd && $fragEnd > $matchEnd) {
+                        // Match end interior to this fragment.
+                        $entryNow = $entries[$fragIdx];
+                        // The shape/length check uses $entry from BEFORE
+                        // the start-split mutation above; for the rare
+                        // start==end-fragment case the start-split
+                        // already shortened entry['bytes'], so check the
+                        // remaining-suffix length against the remaining-
+                        // suffix resolved-text length.
+                        $effectiveBytes = $entryNow['bytes'];
+                        $effectiveFragText = $startFragIdx === $fragIdx
+                            ? substr($fragText, $matchPos - $fragStart)
+                            : $fragText;
+                        if ($entryNow['shape'] !== 'literal'
+                            || strlen($effectiveBytes) !== strlen($effectiveFragText)) {
+                            $stats['cid_split_mismatch'][$oid][$needle] = $fragEnd;
+                            $splitMismatch = true;
+                            break;
+                        }
+                        $matchedTailLen = $matchEnd - max($fragStart, $matchPos);
+                        $endTailBytes = substr($effectiveBytes, $matchedTailLen);
+                        $entries[$fragIdx]['bytes'] = substr($effectiveBytes, 0, $matchedTailLen);
+                        $endFragIdx = $fragIdx;
                         break;
                     }
                     $accum = $fragEnd;
@@ -1532,7 +1582,28 @@ class PDFDoc extends Buffer {
                     if ($k < $startFragIdx) {
                         $newEntries[] = $entry;
                     } elseif ($k === $startFragIdx) {
+                        // Re-emit the pre-match head of the start fragment
+                        // (set by the literal-split branch above). Empty
+                        // when the match started cleanly at a fragment
+                        // boundary, in which case nothing is prepended.
+                        if ($startHeadBytes !== '') {
+                            $newEntries[] = [
+                                'kind'  => 'text',
+                                'bytes' => $startHeadBytes,
+                                'shape' => 'literal',
+                            ];
+                        }
                         $newEntries[] = $placeholderEntry;
+                        // Re-emit the post-match tail of the end fragment.
+                        // For the start==end fragment case both head and
+                        // tail come from the same original entry.
+                        if ($endTailBytes !== '') {
+                            $newEntries[] = [
+                                'kind'  => 'text',
+                                'bytes' => $endTailBytes,
+                                'shape' => 'literal',
+                            ];
+                        }
                     } elseif ($k > $endFragIdx) {
                         $newEntries[] = $entry;
                     }
