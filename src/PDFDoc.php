@@ -262,6 +262,37 @@ class PDFDoc extends Buffer {
     }
 
     /**
+     * Resolve a value that may be an indirect reference to its target's value.
+     *
+     * Handles BOTH the `PDFValueReference` form and the `PDFValueSimple "N G R"`
+     * form: some producers emit `/Resources` or `/Font` as a bare "6 0 R" token
+     * parsed as a simple value rather than a reference object. The previous
+     * `is_a(..., PDFValueReference)` gates missed that form, leaving the dict
+     * unresolved (`get_keys()` === false) so the page's fonts were never
+     * collected — which left accented text (ë/ï/ü) resolved as raw WinAnsi
+     * bytes instead of UTF-8, so accented needles never matched. Returns the
+     * input unchanged when it is not an indirect reference.
+     *
+     * @param mixed $value A PDF value, possibly an indirect reference.
+     *
+     * @return mixed The referenced dictionary value, or $value unchanged.
+     */
+    private function resolveIndirectValue( $value ) {
+        if (!is_object($value) || !method_exists($value, 'get_object_referenced')) {
+            return $value;
+        }
+        $ref = $value->get_object_referenced();
+        if ($ref === false || is_array($ref)) {
+            return $value;
+        }
+        $obj = $this->get_indirect_object($value);
+        if (is_object($obj) && method_exists($obj, 'get_value')) {
+            return $obj->get_value();
+        }
+        return $value;
+    }
+
+    /**
      * Obtains an object from the document, usign the oid in the PDF document.
      * @param oid the oid of the object that is being retrieved
      * @param original if true and the object has been overwritten in this document, the object
@@ -3410,21 +3441,10 @@ class PDFDoc extends Buffer {
         }
 
         // Resources can be an inline dict or a reference; resolve.
-        if (is_a($resources, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
-            $resObj = $this->get_indirect_object($resources);
-            if (is_object($resObj) && method_exists($resObj, 'get_value')) {
-                $resources = $resObj->get_value();
-            }
-        }
+        $resources = $this->resolveIndirectValue($resources);
         if (!isset($resources['Font'])) return $result;
 
-        $fontDict = $resources['Font'];
-        if (is_a($fontDict, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
-            $fontDictObj = $this->get_indirect_object($fontDict);
-            if (is_object($fontDictObj) && method_exists($fontDictObj, 'get_value')) {
-                $fontDict = $fontDictObj->get_value();
-            }
-        }
+        $fontDict = $this->resolveIndirectValue($resources['Font']);
 
         // PDFValueObject implements ArrayAccess; iterate its keys.
         if (method_exists($fontDict, 'get_keys')) {
