@@ -934,11 +934,21 @@ class PDFDoc extends Buffer {
                     continue;
                 }
 
-                // Literal `/FlateDecode` only. The `/Fl` abbreviation and
-                // array-form chained filters are SKIPPED in this pass;
-                // chained-filter dispatch lands with upstream PRs #01-#05.
+                // Accept a single `/FlateDecode` filter AND chained filter
+                // arrays that include `/FlateDecode` (e.g.
+                // `[/ASCII85Decode /FlateDecode]`, as emitted by ReportLab and
+                // similar producers). `get_stream()` already decodes the full
+                // chain via `apply_filter_chain_decode`, and
+                // `PDFObject::set_stream($_, false)` re-encodes it via
+                // `apply_filter_chain_encode` preserving the `/Filter` shape, so
+                // the decode -> replace -> encode round-trip is symmetric for
+                // the standard filters (ASCII85Decode / ASCIIHexDecode /
+                // LZWDecode / RunLengthDecode). Streams whose chain SAPP cannot
+                // decode return a non-string below and are skipped; chains it
+                // cannot re-encode leave `set_stream` a no-op (fail-safe). The
+                // `/Fl` abbreviation is still not handled.
                 $filter = (string) $value['Filter'];
-                if ($filter !== '/FlateDecode') {
+                if (strpos($filter, '/FlateDecode') === false) {
                     continue;
                 }
 
@@ -3420,6 +3430,14 @@ class PDFDoc extends Buffer {
         if (method_exists($fontDict, 'get_keys')) {
             $keys = $fontDict->get_keys();
         } else {
+            return $result;
+        }
+
+        // `get_keys()` can return false (e.g. an empty/unparsable /Font dict on
+        // some chained-filter producers) — guard so the page simply contributes
+        // no per-page fonts (the caller falls back to the document-wide font set)
+        // instead of emitting a `foreach() argument must be of type array` warning.
+        if (!is_array($keys)) {
             return $result;
         }
 
