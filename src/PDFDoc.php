@@ -2061,16 +2061,17 @@ class PDFDoc extends Buffer {
 
             $innerPos = $btPos + 2;
             while ($innerPos < $etPos) {
-                $candidates = [];
-                foreach (['Tj', 'TJ', 'Tf', 'Tm'] as $op) {
-                    $opPos = $this->findNextOperator($stream, $innerPos, $op);
-                    if ($opPos >= 0 && $opPos < $etPos) {
-                        $candidates[] = [$opPos, $op];
-                    }
-                }
-                if (count($candidates) === 0) break;
-                usort($candidates, function ($a, $b) { return $a[0] - $b[0]; });
-                [$opPos, $opName] = $candidates[0];
+                // Single forward scan for the NEXT operator of any tracked
+                // type. The previous approach called findNextOperator() once
+                // per type (Tj/TJ/Tf/Tm) every step — and a type absent from
+                // the rest of the block scanned to its next occurrence
+                // anywhere ahead, making the parse O(n^2) per stream (the
+                // dominant cost of replace_text_in_document on large PDFs).
+                // findNextAnyOperator advances only to the next operator, so
+                // the per-block scan is linear. Behaviour is identical: the
+                // old code already picked the earliest-position candidate.
+                [$opPos, $opName] = $this->findNextAnyOperator($stream, $innerPos, ['Tj', 'TJ', 'Tf', 'Tm']);
+                if ($opPos < 0 || $opPos >= $etPos) break;
 
                 if ($opName === 'Tf') {
                     $windowStart = max($innerPos, $opPos - 64);
@@ -3625,6 +3626,90 @@ class PDFDoc extends Buffer {
             $i++;
         }
         return -1;
+    }
+
+    /**
+     * Like {@see findNextOperator} but matches the EARLIEST occurrence of any
+     * operator in $ops with a single forward scan, returning [offset, op].
+     *
+     * Used by parseContentStreamModel's inner loop to avoid scanning the
+     * stream once per operator type at every step (which is O(n^2) per
+     * stream). Shares the exact string-state-aware tokenizer so phantom
+     * operators inside `(...)` / `<...>` / comments are ignored. Returns
+     * [-1, null] when no operator in $ops is found (or on unterminated hex).
+     *
+     * @param string   $stream Decoded content stream.
+     * @param int      $start  Byte offset to scan from.
+     * @param string[] $ops    Operator tokens to look for (e.g. ['Tj','TJ','Tf','Tm']).
+     *
+     * @return array{0:int,1:?string} [offset, matched-op] or [-1, null].
+     */
+    private function findNextAnyOperator($stream, $start, array $ops) {
+        $len = strlen($stream);
+        $i = $start;
+
+        while ($i < $len) {
+            $c = $stream[$i];
+
+            // Skip PDF comments (`%` to end-of-line).
+            if ($c === '%') {
+                $i++;
+                while ($i < $len && $stream[$i] !== "\n" && $stream[$i] !== "\r") {
+                    $i++;
+                }
+                continue;
+            }
+
+            // Skip literal strings `(...)` with backslash escapes + nesting.
+            if ($c === '(') {
+                $depth = 1;
+                $i++;
+                while ($i < $len && $depth > 0) {
+                    $cc = $stream[$i];
+                    if ($cc === '\\') {
+                        $i += 2;
+                        continue;
+                    }
+                    if ($cc === '(') {
+                        $depth++;
+                    } elseif ($cc === ')') {
+                        $depth--;
+                    }
+                    $i++;
+                }
+                continue;
+            }
+
+            // Skip hex strings `<...>` (but not `<<` dict delimiters).
+            if ($c === '<' && $i + 1 < $len && $stream[$i + 1] !== '<') {
+                $closing = strpos($stream, '>', $i + 1);
+                if ($closing === false) {
+                    return [-1, null];
+                }
+                $i = $closing + 1;
+                continue;
+            }
+
+            // Token start must follow whitespace (or BOF). At most one of the
+            // distinct two-char ops can match at a given position.
+            $before = $i === 0 ? ' ' : $stream[$i - 1];
+            if (preg_match('/\s/', $before)) {
+                foreach ($ops as $op) {
+                    $opLen = strlen($op);
+                    if ($i + $opLen <= $len && substr_compare($stream, $op, $i, $opLen) === 0) {
+                        $afterPos = $i + $opLen;
+                        $after = $afterPos >= $len ? ' ' : $stream[$afterPos];
+                        if ($afterPos === $len || preg_match('/\s/', $after)) {
+                            return [$i, $op];
+                        }
+                    }
+                }
+            }
+
+            $i++;
+        }
+
+        return [-1, null];
     }
 
     /**
