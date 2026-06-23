@@ -3499,9 +3499,18 @@ class PDFDoc extends Buffer {
         $encodingDictUnhandled = null;
         if (isset($fontValue['Encoding'])) {
             $encodingValue = $fontValue['Encoding'];
+            // Only an inline dictionary (`/BaseEncoding` + `/Differences`) is
+            // "unhandled". A NAMED encoding (`/Identity-H`, `/WinAnsiEncoding`,
+            // …) must route to forName() below. get_keys() returns `false` for
+            // a name value (PDFValueType) and `[]`/array for a dict, so we MUST
+            // guard with is_array() — `false !== []` is true and would wrongly
+            // flag named encodings (e.g. Identity-H from Google Docs/Skia) as an
+            // unhandled dict, skip the ToUnicode CMap, and replace nothing.
+            $encodingKeys = (is_object($encodingValue) && method_exists($encodingValue, 'get_keys'))
+                ? $encodingValue->get_keys()
+                : null;
             if (is_a($encodingValue, 'ddn\\sapp\\pdfvalue\\PDFValueObject')
-                || (is_object($encodingValue) && method_exists($encodingValue, 'get_keys')
-                    && $encodingValue->get_keys() !== [])) {
+                || (is_array($encodingKeys) && $encodingKeys !== [])) {
                 // Inline dict shape. Best-effort honour `/BaseEncoding`.
                 $encodingHandled = false;
                 $encodingDictUnhandled = $baseFont;
