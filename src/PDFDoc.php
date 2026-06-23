@@ -2730,10 +2730,75 @@ class PDFDoc extends Buffer {
                         continue;
                     }
 
-                    // v1 restriction: start op must be last in its block,
-                    // end op must be first in its block.
                     $startBlock = $blocks[$startEntry['block_idx']];
                     $endBlock   = $blocks[$endEntry['block_idx']];
+
+                    // Per-glyph (Skia / Google-Docs / PDF.js) shape: each
+                    // WORD is its own BT/ET block and each GLYPH its own
+                    // Tj, so a multi-word needle consumes whole
+                    // intervening blocks and ENDS at the LAST op of the
+                    // end block — the opposite alignment from the
+                    // tagged-PDF span case the v1 path below handles
+                    // (start-last / end-first). Detect a whole-block
+                    // consumption (the match ends exactly at the tail of
+                    // the end block's last op, no trailing suffix) and
+                    // splice the entire block span with a single
+                    // placeholder. Each block re-establishes its own
+                    // BT/Tm, so dropping the consumed blocks leaves later
+                    // text unaffected.
+                    $endOps           = $endBlock['operators'];
+                    $endOpResolvedLen = strlen($endOps[$endEntry['op_idx']]['resolved_text']);
+                    // The match must end on a clean glyph boundary (whole
+                    // last glyph consumed). What may follow within the end
+                    // block is only trailing punctuation/whitespace glued
+                    // to the word ("Advocaten,", "5566,", "K,") — that
+                    // gets consumed with the block (a trailing comma is
+                    // dropped, which beats leaking the entity). A trailing
+                    // LETTER/DIGIT means the needle is a prefix of a longer
+                    // token (e.g. "Jan" in "Janssen"); the punctuation-only
+                    // guard rejects that so we never over-redact.
+                    $endsOnGlyphBoundary = ($matchEnd - $endEntry['text_start']) === $endOpResolvedLen;
+                    $endTrailing = '';
+                    for ($ti = $endEntry['op_idx'] + 1; $ti < count($endOps); $ti++) {
+                        $endTrailing .= $endOps[$ti]['resolved_text'];
+                    }
+                    $endAtBlockTail = $endsOnGlyphBoundary
+                        && ($endTrailing === '' || preg_match('/^[\s\p{P}]+$/u', $endTrailing) === 1);
+                    // Gate on the per-glyph signature (a boundary block
+                    // with more than one operator). Pure one-op-per-block
+                    // spans — the tagged-PDF /Span case — keep using the
+                    // proven v1 path below, which already handles them
+                    // correctly (their single op is both first and last).
+                    // This keeps the new path strictly additive: it only
+                    // engages for the Skia/Google-Docs glyph-split layout
+                    // the v1 path cannot match.
+                    $isPerGlyphSpan = count($startBlock['operators']) > 1
+                        || count($endOps) > 1;
+                    if ($endAtBlockTail === true && $isPerGlyphSpan === true) {
+                        $edit = $this->buildWholeBlockSpanEdit(
+                            $stream, $startBlock, $startEntry['op_idx'],
+                            $matchPos - $startEntry['text_start'],
+                            $endBlock, $placeholder, $pageFonts, $pageOid, $stats
+                        );
+                        if ($edit !== null) {
+                            $edits[] = $edit;
+                            if (!isset($stats['replacements_per_needle'][$needle])) {
+                                $stats['replacements_per_needle'][$needle] = 0;
+                            }
+                            $stats['replacements_per_needle'][$needle]++;
+                            if (!isset($stats['cross_block_matches'])) {
+                                $stats['cross_block_matches'] = 0;
+                            }
+                            $stats['cross_block_matches']++;
+                            $searchFrom = $matchEnd;
+                            continue;
+                        }
+                        // Couldn't build (mid-glyph start / no fallback);
+                        // fall through to the v1 path as a best effort.
+                    }
+
+                    // v1 restriction: start op must be last in its block,
+                    // end op must be first in its block.
                     if ($startEntry['op_idx'] !== count($startBlock['operators']) - 1
                         || $endEntry['op_idx'] !== 0) {
                         if (!isset($stats['cross_block_skipped_multi_op_block'])) {
@@ -2824,7 +2889,14 @@ class PDFDoc extends Buffer {
             if (count($b['operators']) === 0) continue;
             if ($b['font_name'] === null) continue;
             if (abs($b['tm']['b']) > 0.001 || abs($b['tm']['c']) > 0.001) continue;
-            if ($b['tm']['a'] <= 0 || $b['tm']['d'] <= 0) continue;
+            // Reject only a DEGENERATE (near-zero) scale. A negative
+            // scale is a legitimate axis flip: Skia / Google-Docs /
+            // PDF.js emit text under a vertical flip (d = -1, top-left
+            // origin). The old `<= 0` test rejected those, leaving every
+            // block of such a document ineligible — which built zero
+            // logical lines and silently disabled all cross-block and
+            // cross-line matching (so multi-word needles never matched).
+            if (abs($b['tm']['a']) < 0.001 || abs($b['tm']['d']) < 0.001) continue;
             $eligible[] = $idx;
         }
 
@@ -3000,6 +3072,82 @@ class PDFDoc extends Buffer {
         return [
             'start'       => $startOp['operand_start'],
             'end'         => $endOp['op_offset'] + 2,
+            'replacement' => implode(' ', $parts),
+        ];
+    }
+
+    /**
+     * Build a whole-block-span edit for the per-glyph (Skia /
+     * Google-Docs / PDF.js) layout where each word is its own BT/ET
+     * block and each glyph its own Tj. A multi-word needle there
+     * consumes whole intervening blocks and ends at the last glyph of
+     * the end block, so the splice replaces the entire byte range
+     * `[startBlock.bt_offset, endBlock.et_offset+2]` with a single
+     * placeholder.
+     *
+     * The replacement re-emits the start block's bytes from `BT` up to
+     * (but not including) `startOp`'s operand. That preserves the
+     * block's `Tf`/`Tm`, the `Td` that positions `startOp`, AND any
+     * prefix glyph-ops before the match (each a complete `<...> Tj`
+     * with its own `Td`) verbatim — so the placeholder lands exactly
+     * where the matched text began. The fallback font renders the
+     * placeholder (the subset Identity-H font can't). Everything from
+     * `startOp`'s glyph through the end block's `ET` is dropped; each
+     * surviving block re-establishes its own `BT`/`Tm`, so later text
+     * is unaffected.
+     *
+     * Returns null when the splice can't safely run: a mid-glyph start
+     * (the relative-`Td` advance can't be split without per-glyph
+     * metrics), a missing page oid, or no fallback resource.
+     *
+     * @param string $stream          Decoded content stream bytes.
+     * @param array  $startBlock      Start BTBlock from parseContentStreamModel.
+     * @param int    $startOpIdx      Index of the op where the match begins.
+     * @param int    $startInResolved Byte offset of the match start within startOp.resolved_text.
+     * @param array  $endBlock        End BTBlock (its ET closes the span).
+     * @param string $placeholder     Replacement text.
+     * @param array  $pageFonts       Font resource map for the page.
+     * @param ?int   $pageOid         Page object id (for fallback font injection).
+     * @param array  $stats           Diagnostic accumulator (by-ref).
+     *
+     * @return ?array{start:int,end:int,replacement:string}
+     */
+    private function buildWholeBlockSpanEdit(
+        string $stream, array $startBlock, int $startOpIdx, int $startInResolved,
+        array $endBlock, string $placeholder, array $pageFonts,
+        $pageOid, array &$stats
+    ): ?array {
+        if ($pageOid === null) return null;
+        // Only support a clean op-boundary start. Whole-word entities
+        // begin at a glyph boundary; a mid-glyph start would require
+        // splitting a relative-Td advance, which isn't safe without
+        // per-glyph metrics.
+        if ($startInResolved !== 0) return null;
+
+        $startOp = $startBlock['operators'][$startOpIdx];
+
+        $fallbackBytes = $this->encodeViaFallback($placeholder);
+        if ($fallbackBytes === null) return null;
+        $fallbackResource = $this->injectFallbackFontResource($pageOid);
+        if ($fallbackResource === null) return null;
+
+        // BT .. Tf .. Tm .. (prefix glyph ops) .. Td-positioning-startOp
+        $setup = substr(
+            $stream, $startBlock['bt_offset'],
+            $startOp['operand_start'] - $startBlock['bt_offset']
+        );
+
+        $parts = [];
+        $parts[] = $setup;
+        $parts[] = $fallbackResource . ' 10 Tf ('
+            . $this->escapePdfLiteral($fallbackBytes) . ') Tj';
+        $parts[] = 'ET';
+
+        $stats['subset_font_fallbacks_used']++;
+
+        return [
+            'start'       => $startBlock['bt_offset'],
+            'end'         => $endBlock['et_offset'] + 2,
             'replacement' => implode(' ', $parts),
         ];
     }
@@ -3254,7 +3402,14 @@ class PDFDoc extends Buffer {
             if (count($b['operators']) === 0) continue;
             if ($b['font_name'] === null) continue;
             if (abs($b['tm']['b']) > 0.001 || abs($b['tm']['c']) > 0.001) continue;
-            if ($b['tm']['a'] <= 0 || $b['tm']['d'] <= 0) continue;
+            // Reject only a DEGENERATE (near-zero) scale. A negative
+            // scale is a legitimate axis flip: Skia / Google-Docs /
+            // PDF.js emit text under a vertical flip (d = -1, top-left
+            // origin). The old `<= 0` test rejected those, leaving every
+            // block of such a document ineligible — which built zero
+            // logical lines and silently disabled all cross-block and
+            // cross-line matching (so multi-word needles never matched).
+            if (abs($b['tm']['a']) < 0.001 || abs($b['tm']['d']) < 0.001) continue;
             $eligible[] = $idx;
         }
 
