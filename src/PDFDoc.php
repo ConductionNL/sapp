@@ -1127,6 +1127,17 @@ class PDFDoc extends Buffer {
             }
             $pageValue['Resources'] = clone $resObj->get_value();
             $resources = $pageValue['Resources'];
+        } elseif (($resourcesRefOid = $this->indirectReferenceOid($resources)) !== null) {
+            // /Resources is a bare `N 0 R` reference stored as a
+            // PDFValueSimple (the shape LibreOffice/Collabora emit; cf. the
+            // /Contents handling in buildFontContext()). Resolve, deep-copy,
+            // attach to page - same rationale as the PDFValueReference branch.
+            $resObj = $this->get_object($resourcesRefOid);
+            if (!is_object($resObj) || !method_exists($resObj, 'get_value')) {
+                return null;
+            }
+            $pageValue['Resources'] = clone $resObj->get_value();
+            $resources = $pageValue['Resources'];
         }
 
         // Resolve the Font sub-dict.
@@ -1136,6 +1147,14 @@ class PDFDoc extends Buffer {
             $fontDict = $resources['Font'];
         } elseif (is_a($fontDict, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
             $fontDictObj = $this->get_indirect_object($fontDict);
+            if (!is_object($fontDictObj) || !method_exists($fontDictObj, 'get_value')) {
+                return null;
+            }
+            $resources['Font'] = clone $fontDictObj->get_value();
+            $fontDict = $resources['Font'];
+        } elseif (($fontDictRefOid = $this->indirectReferenceOid($fontDict)) !== null) {
+            // /Font is a bare `N 0 R` reference (LibreOffice/Collabora shape).
+            $fontDictObj = $this->get_object($fontDictRefOid);
             if (!is_object($fontDictObj) || !method_exists($fontDictObj, 'get_value')) {
                 return null;
             }
@@ -1176,6 +1195,38 @@ class PDFDoc extends Buffer {
 
         $this->_fallback_font_injected[$pageOid] = '/' . $name;
         return '/' . $name;
+    }
+
+    /**
+     * Resolve an indirect-reference value to the object id it points at, or
+     * null when $value is not an indirect reference.
+     *
+     * Accepts both a PDFValueReference and the bare `N 0 R` PDFValueSimple
+     * shape that LibreOffice/Collabora (and others) emit for /Resources,
+     * /Font and similar entries - mirroring the resolution buildFontContext()
+     * already performs for /Contents.
+     *
+     * @param mixed $value Candidate value from a dictionary.
+     *
+     * @return int|null Referenced object id, or null when not a reference.
+     */
+    private function indirectReferenceOid($value) {
+        if (!is_object($value) || !method_exists($value, 'get_object_referenced')) {
+            return null;
+        }
+        $ref = $value->get_object_referenced();
+        if (is_int($ref)) {
+            return $ref;
+        }
+        if (is_string($ref) && ctype_digit($ref)) {
+            return (int) $ref;
+        }
+        if (is_array($ref) && count($ref) === 1
+            && (is_int($ref[0]) || (is_string($ref[0]) && ctype_digit($ref[0])))
+        ) {
+            return (int) $ref[0];
+        }
+        return null;
     }
 
     /**
@@ -1581,6 +1632,8 @@ class PDFDoc extends Buffer {
                 // byte slice below doesn't cover.
                 $startHeadBytes = '';
                 $endTailBytes = '';
+                $startFragShape = 'literal';
+                $endFragShape = 'literal';
                 $accum = 0;
                 $splitMismatch = false;
                 foreach ($fragmentIndices as $fragIdx) {
@@ -1591,19 +1644,23 @@ class PDFDoc extends Buffer {
                     if ($fragStart === $matchPos) {
                         $startFragIdx = $fragIdx;
                     } elseif ($fragStart < $matchPos && $fragEnd > $matchPos) {
-                        // Match start interior to this fragment.
-                        if ($entry['shape'] !== 'literal'
-                            || strlen($entry['bytes']) !== strlen($fragText)) {
-                            // Hex shape, or simple-font encoding where
-                            // raw bytes don't map 1:1 to resolved bytes
-                            // (multi-byte UTF-8 codepoints, ligature
-                            // CMap entries). Conservative bail.
+                        // Match start interior to this fragment. Byte-sliceable
+                        // when the raw operand bytes map 1:1 to the resolved-text
+                        // bytes (strlen equal) - true for literal fragments AND
+                        // for hex fragments whose font uses single-byte codes
+                        // resolving to single-byte (ASCII) characters (the
+                        // LibreOffice/Carlito case). Multi-byte CID codes or
+                        // multi-byte UTF-8 glyphs (é, €, ligature CMap entries)
+                        // fail the length test and bail conservatively, since a
+                        // raw byte slice would cut a code/codepoint in half.
+                        if (strlen($entry['bytes']) !== strlen($fragText)) {
                             $stats['cid_split_mismatch'][$oid][$needle] = $fragStart;
                             $splitMismatch = true;
                             break;
                         }
                         $headLen = $matchPos - $fragStart;
                         $startHeadBytes = substr($entry['bytes'], 0, $headLen);
+                        $startFragShape = $entry['shape'];
                         // Truncate the start fragment in-place to the
                         // matched suffix; the head bytes will be re-
                         // inserted as a new entry during the splice.
@@ -1625,14 +1682,17 @@ class PDFDoc extends Buffer {
                         $effectiveFragText = $startFragIdx === $fragIdx
                             ? substr($fragText, $matchPos - $fragStart)
                             : $fragText;
-                        if ($entryNow['shape'] !== 'literal'
-                            || strlen($effectiveBytes) !== strlen($effectiveFragText)) {
+                        // Same 1:1 byte-mapping rule as the interior-start
+                        // branch, so hex fragments with single-byte ASCII codes
+                        // are sliceable; multi-byte codes/codepoints still bail.
+                        if (strlen($effectiveBytes) !== strlen($effectiveFragText)) {
                             $stats['cid_split_mismatch'][$oid][$needle] = $fragEnd;
                             $splitMismatch = true;
                             break;
                         }
                         $matchedTailLen = $matchEnd - max($fragStart, $matchPos);
                         $endTailBytes = substr($effectiveBytes, $matchedTailLen);
+                        $endFragShape = $entryNow['shape'];
                         $entries[$fragIdx]['bytes'] = substr($effectiveBytes, 0, $matchedTailLen);
                         $endFragIdx = $fragIdx;
                         break;
@@ -1721,7 +1781,7 @@ class PDFDoc extends Buffer {
                             $newEntries[] = [
                                 'kind'  => 'text',
                                 'bytes' => $startHeadBytes,
-                                'shape' => 'literal',
+                                'shape' => $startFragShape,
                             ];
                         }
                         $newEntries[] = $placeholderEntry;
@@ -1732,7 +1792,7 @@ class PDFDoc extends Buffer {
                             $newEntries[] = [
                                 'kind'  => 'text',
                                 'bytes' => $endTailBytes,
-                                'shape' => 'literal',
+                                'shape' => $endFragShape,
                             ];
                         }
                     } elseif ($k > $endFragIdx) {
@@ -3782,7 +3842,20 @@ class PDFDoc extends Buffer {
                 $before = $i === 0 ? ' ' : $stream[$i - 1];
                 $afterPos = $i + $opLen;
                 $after = $afterPos >= $len ? ' ' : $stream[$afterPos];
-                if (preg_match('/\s/', $before) && ($afterPos === $len || preg_match('/\s/', $after))) {
+                // PDF 1.7 §7.2.2: an operator token is delimited by whitespace
+                // OR by a delimiter character. LibreOffice/Collabora emit
+                // `]TJ` / `>Tj` / `Tf[` with NO whitespace between the operator
+                // and the adjacent operand delimiter, so a whitespace-only
+                // boundary test misses every such operator. Accept a closing
+                // delimiter ()>]}) before the token - but NOT `/`, which would
+                // make a name like `/TJ` look like an operator. After the token,
+                // any delimiter or whitespace is a valid boundary.
+                $beforeOk = preg_match('/\s/', $before) === 1
+                    || strpos(')>]}', $before) !== false;
+                $afterOk = $afterPos === $len
+                    || preg_match('/\s/', $after) === 1
+                    || strpos('()<>[]{}/%', $after) !== false;
+                if ($beforeOk && $afterOk) {
                     return $i;
                 }
             }
@@ -3857,13 +3930,19 @@ class PDFDoc extends Buffer {
             // Token start must follow whitespace (or BOF). At most one of the
             // distinct two-char ops can match at a given position.
             $before = $i === 0 ? ' ' : $stream[$i - 1];
-            if (preg_match('/\s/', $before)) {
+            // Same delimiter-aware boundary rule as findNextOperator(): accept a
+            // closing delimiter ()>]}) before the operator so `]TJ` / `>Tj`
+            // (LibreOffice/Collabora output) is recognised, but not `/` (a name
+            // like `/TJ` is not an operator).
+            if (preg_match('/\s/', $before) === 1 || strpos(')>]}', $before) !== false) {
                 foreach ($ops as $op) {
                     $opLen = strlen($op);
                     if ($i + $opLen <= $len && substr_compare($stream, $op, $i, $opLen) === 0) {
                         $afterPos = $i + $opLen;
                         $after = $afterPos >= $len ? ' ' : $stream[$afterPos];
-                        if ($afterPos === $len || preg_match('/\s/', $after)) {
+                        if ($afterPos === $len
+                            || preg_match('/\s/', $after) === 1
+                            || strpos('()<>[]{}/%', $after) !== false) {
                             return [$i, $op];
                         }
                     }
