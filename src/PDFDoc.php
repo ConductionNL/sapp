@@ -1417,6 +1417,15 @@ class PDFDoc extends Buffer {
             $output, $substitutions, $pageFonts, $pageOid, $oid, $stats
         );
 
+        // Phase 4 (cross-line-matching): cross-LINE pass — finds needles
+        // whose text wraps across a visual line break (e.g. "14 mei" at
+        // the end of one line + "2026" at the start of the next). Pairs
+        // vertically adjacent same-font blocks and matches across the
+        // boundary, treating the wrap as the whitespace it represents.
+        $output = $this->applyCrossLineReplacements(
+            $output, $substitutions, $pageFonts, $pageOid, $oid, $stats
+        );
+
         return $output;
     }
 
@@ -2862,7 +2871,8 @@ class PDFDoc extends Buffer {
         array $startBlock, int $startOpIdx, int $startInResolved,
         array $endBlock,   int $endOpIdx,   int $endInResolved,
         string $placeholder, array $pageFonts,
-        $pageOid, array &$stats
+        $pageOid, array &$stats,
+        bool $preserveInterBlockBytes = false
     ): ?array {
         $startOp = $startBlock['operators'][$startOpIdx];
         $endOp   = $endBlock['operators'][$endOpIdx];
@@ -2907,6 +2917,22 @@ class PDFDoc extends Buffer {
         // Close start block.
         $parts[] = 'ET';
 
+        // Phase 4 (cross-line-matching): the byte range between the
+        // start block's ET and the end block's BT can carry graphics
+        // state the rest of the page depends on (colour ops, q/Q,
+        // re/W clip paths between paragraphs). Cross-line edits span
+        // whole-line distances where dropping these is observable, so
+        // re-emit the range verbatim. Cross-block (same-line) edits
+        // keep the historical drop behaviour — tagged-PDF span splits
+        // are byte-adjacent and have nothing in the gap.
+        if ($preserveInterBlockBytes === true) {
+            $interStart = $startBlock['et_offset'] + 2;
+            $interLen = $endBlock['bt_offset'] - $interStart;
+            if ($interLen > 0) {
+                $parts[] = substr($stream, $interStart, $interLen);
+            }
+        }
+
         // Re-emit end block's BT and setup (Tm, Tf, etc.) — bytes
         // from endBlock.bt_offset to endOp.operand_start. Includes
         // the literal "BT" token.
@@ -2934,6 +2960,319 @@ class PDFDoc extends Buffer {
             'end'         => $endOp['op_offset'] + 2,
             'replacement' => implode(' ', $parts),
         ];
+    }
+
+    /**
+     * Phase 4 (cross-line-matching): post-pass that finds needles whose
+     * text wraps across a visual LINE break — "14 mei" at the end of one
+     * line and "2026" at the start of the next. Phases 1-3 only match
+     * within a logical line (same Y); this pass pairs vertically
+     * adjacent same-font blocks and matches across the boundary.
+     *
+     * The wrap point represents whitespace: producers either keep the
+     * trailing space on the top line ("14 mei " + "2026", Word's shape)
+     * or drop it entirely ("14 mei" + "2026"). Concatenation handles
+     * the former directly; for the latter a synthetic space is inserted
+     * into the match view and a match is only accepted when the needle
+     * has a literal space at that position (the synthetic char never
+     * maps to operand bytes — it lies strictly between the two ops, so
+     * the splice machinery never sees it).
+     *
+     * v1 restrictions (mirror Phase 3): the match must start in the
+     * LAST operator of the top block and end in the FIRST operator of
+     * the bottom block, and the pair must be stream-ordered
+     * (bottom.bt_offset > top.et_offset). Needles spanning three or
+     * more lines are out of scope.
+     *
+     * @param string $stream        Decoded content stream bytes (post-Phase-3).
+     * @param array  $substitutions needle → placeholder
+     * @param array  $pageFonts     Font resource map for the page.
+     * @param ?int   $pageOid       Page object id (for fallback font injection).
+     * @param int    $oid           Object id (diagnostic).
+     * @param array  $stats         Diagnostic accumulator (by-ref).
+     *
+     * @return string Possibly-modified stream bytes.
+     *
+     * @spec openspec/changes/feat-cross-line-matching/design.md
+     */
+    private function applyCrossLineReplacements(
+        string $stream, array $substitutions, array $pageFonts,
+        $pageOid, int $oid, array &$stats
+    ): string {
+        if (count($substitutions) === 0) return $stream;
+        if (strpos($stream, 'BT') === false) return $stream;
+
+        $blocks = $this->parseContentStreamModel($stream, $pageFonts);
+        if (count($blocks) < 2) return $stream;
+
+        $pairs = $this->groupBlocksIntoLinePairs($blocks, $stats);
+        if (empty($pairs)) return $stream;
+
+        $edits = [];
+
+        foreach ($pairs as [$topIdx, $bottomIdx]) {
+            $topBlock    = $blocks[$topIdx];
+            $bottomBlock = $blocks[$bottomIdx];
+
+            // Stream-order guard: the edit re-emits bytes between the
+            // top block's ET and the bottom block's BT; a pair whose
+            // stream order disagrees with its visual order can't be
+            // spliced as one contiguous range.
+            if ($bottomBlock['bt_offset'] <= $topBlock['et_offset']) {
+                continue;
+            }
+
+            // Concatenated match view across the pair, with per-op
+            // spans in concat coordinates (same shape as Phase 3).
+            $concat = '';
+            $opIndex = [];
+            $syntheticPos = -1;
+            foreach ([$topIdx, $bottomIdx] as $blockIdx) {
+                if ($blockIdx === $bottomIdx) {
+                    // Line-break = whitespace. Insert a synthetic space
+                    // only when the top line didn't keep its trailing
+                    // space and the bottom line doesn't lead with one.
+                    if ($concat !== '' && !preg_match('/\s$/', $concat)) {
+                        $bottomFirst = $blocks[$bottomIdx]['operators'][0]['resolved_text'] ?? '';
+                        if ($bottomFirst === '' || !preg_match('/^\s/', $bottomFirst)) {
+                            $syntheticPos = strlen($concat);
+                            $concat .= ' ';
+                        }
+                    }
+                }
+                foreach ($blocks[$blockIdx]['operators'] as $opIdx => $op) {
+                    $opStart = strlen($concat);
+                    $concat .= $op['resolved_text'];
+                    $opIndex[] = [
+                        'block_idx'  => $blockIdx,
+                        'op_idx'     => $opIdx,
+                        'text_start' => $opStart,
+                        'text_end'   => strlen($concat),
+                    ];
+                }
+            }
+            if ($concat === '') continue;
+
+            // Ranges already claimed by an accepted match, in concat
+            // coordinates. Overlapping needles ("4 mei 2026" inside
+            // "14 mei 2026") otherwise both build edits over the SAME
+            // byte range; the applier would keep only one — leaving
+            // replacements_per_needle over-counted and the winner
+            // dependent on map order rather than on which needle
+            // actually covers the text.
+            $claimed = [];
+
+            foreach ($substitutions as $needle => $placeholder) {
+                if ($needle === '' || strlen($needle) > strlen($concat)) continue;
+
+                $searchFrom = 0;
+                while (true) {
+                    $matchPos = strpos($concat, $needle, $searchFrom);
+                    if ($matchPos === false) break;
+                    $matchEnd = $matchPos + strlen($needle);
+
+                    // Skip matches overlapping an already-claimed range.
+                    $overlapsClaimed = false;
+                    foreach ($claimed as [$cStart, $cEnd]) {
+                        if ($matchPos < $cEnd && $matchEnd > $cStart) {
+                            $overlapsClaimed = true;
+                            break;
+                        }
+                    }
+                    if ($overlapsClaimed === true) {
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    // A synthetic space inside the match must line up
+                    // with a literal space in the needle — it stands in
+                    // for the wrap, not for arbitrary characters.
+                    if ($syntheticPos >= 0
+                        && $syntheticPos > $matchPos && $syntheticPos < $matchEnd
+                        && $needle[$syntheticPos - $matchPos] !== ' ') {
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    $startEntry = null;
+                    $endEntry   = null;
+                    foreach ($opIndex as $entry) {
+                        if ($startEntry === null
+                            && $matchPos >= $entry['text_start']
+                            && $matchPos < $entry['text_end']) {
+                            $startEntry = $entry;
+                        }
+                        if ($matchEnd > $entry['text_start']
+                            && $matchEnd <= $entry['text_end']) {
+                            $endEntry = $entry;
+                            break;
+                        }
+                    }
+                    if ($startEntry === null || $endEntry === null) {
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    // Phase 4 only adds cross-LINE coverage: the match
+                    // must genuinely span from the top block into the
+                    // bottom block. Same-block residue is the earlier
+                    // phases' territory (and their skip diagnostics).
+                    if ($startEntry['block_idx'] !== $topIdx
+                        || $endEntry['block_idx'] !== $bottomIdx) {
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    // v1 restriction: start op last in top block, end op
+                    // first in bottom block (mirrors Phase 3).
+                    if ($startEntry['op_idx'] !== count($topBlock['operators']) - 1
+                        || $endEntry['op_idx'] !== 0) {
+                        if (!isset($stats['cross_line_skipped_multi_op_block'])) {
+                            $stats['cross_line_skipped_multi_op_block'] = 0;
+                        }
+                        $stats['cross_line_skipped_multi_op_block']++;
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    $edit = $this->buildCrossBlockEdit(
+                        $stream,
+                        $topBlock, $startEntry['op_idx'],
+                        $matchPos - $startEntry['text_start'],
+                        $bottomBlock, $endEntry['op_idx'],
+                        $matchEnd - $endEntry['text_start'],
+                        $placeholder, $pageFonts, $pageOid, $stats,
+                        true
+                    );
+
+                    if ($edit === null) {
+                        $searchFrom = $matchPos + 1;
+                        continue;
+                    }
+
+                    $edits[] = $edit;
+                    $claimed[] = [$matchPos, $matchEnd];
+                    if (!isset($stats['replacements_per_needle'][$needle])) {
+                        $stats['replacements_per_needle'][$needle] = 0;
+                    }
+                    $stats['replacements_per_needle'][$needle]++;
+                    if (!isset($stats['cross_line_matches'])) {
+                        $stats['cross_line_matches'] = 0;
+                    }
+                    $stats['cross_line_matches']++;
+
+                    $searchFrom = $matchEnd;
+                }
+            }
+        }
+
+        if (empty($edits)) return $stream;
+
+        // Apply edits in reverse offset order; skip overlaps (same
+        // policy + rationale as the Phase 3 applier).
+        usort($edits, function ($a, $b) { return $b['start'] - $a['start']; });
+        $lastStart = PHP_INT_MAX;
+        foreach ($edits as $e) {
+            if ($e['end'] > $lastStart) {
+                continue;
+            }
+            $stream = substr($stream, 0, $e['start'])
+                . $e['replacement']
+                . substr($stream, $e['end']);
+            $lastStart = $e['start'];
+        }
+        return $stream;
+    }
+
+    /**
+     * Pair vertically adjacent blocks for cross-line matching: same
+     * font name + size, identity axes, top-to-bottom Y order with a
+     * line gap in (0.5, 2.0 × font_size] — one line of leading, not a
+     * paragraph break — and left margins within 1.5 × font_size of
+     * each other (wrapped continuations return to the paragraph
+     * margin; same-Y-range columns sit much further apart).
+     *
+     * When a visual line consists of several blocks (Phase 3's
+     * logical-line case), the pair is built from the LAST block of the
+     * top line and the FIRST block of the bottom line — the only two
+     * blocks a wrapped needle can touch.
+     *
+     * @param array $blocks parseContentStreamModel output.
+     * @param array $stats  Diagnostic accumulator (by-ref).
+     *
+     * @return array<int, array{0:int, 1:int}> List of [topIdx, bottomIdx] pairs.
+     *
+     * @spec openspec/changes/feat-cross-line-matching/design.md
+     */
+    private function groupBlocksIntoLinePairs(array $blocks, array &$stats): array
+    {
+        // Same eligibility as the Phase 3 grouper.
+        $eligible = [];
+        foreach ($blocks as $idx => $b) {
+            if (count($b['operators']) === 0) continue;
+            if ($b['font_name'] === null) continue;
+            if (abs($b['tm']['b']) > 0.001 || abs($b['tm']['c']) > 0.001) continue;
+            if ($b['tm']['a'] <= 0 || $b['tm']['d'] <= 0) continue;
+            $eligible[] = $idx;
+        }
+
+        $fontBuckets = [];
+        foreach ($eligible as $idx) {
+            $b = $blocks[$idx];
+            $key = $b['font_name'] . '|' . (string) $b['font_size'];
+            $fontBuckets[$key][] = $idx;
+        }
+
+        $pairs = [];
+        foreach ($fontBuckets as $bucket) {
+            if (count($bucket) < 2) continue;
+
+            usort($bucket, function ($a, $b) use ($blocks) {
+                $dy = $blocks[$b]['tm']['f'] - $blocks[$a]['tm']['f'];
+                if (abs($dy) > 0.5) return $dy > 0 ? 1 : -1;
+                return $blocks[$a]['tm']['e'] <=> $blocks[$b]['tm']['e'];
+            });
+
+            // Collapse same-Y runs into visual lines (X-ascending).
+            $visualLines = [];
+            $i = 0;
+            while ($i < count($bucket)) {
+                $line = [$bucket[$i]];
+                $j = $i + 1;
+                $baseY = $blocks[$bucket[$i]]['tm']['f'];
+                while ($j < count($bucket)
+                    && abs($blocks[$bucket[$j]]['tm']['f'] - $baseY) <= 0.5) {
+                    $line[] = $bucket[$j];
+                    $j++;
+                }
+                $visualLines[] = $line;
+                $i = $j;
+            }
+
+            // Pair consecutive lines whose gap is one leading step.
+            for ($k = 0; $k + 1 < count($visualLines); $k++) {
+                $topLine    = $visualLines[$k];
+                $bottomLine = $visualLines[$k + 1];
+                $topFirst    = $blocks[$topLine[0]];
+                $bottomFirst = $blocks[$bottomLine[0]];
+
+                $fontSize = (float) $topFirst['font_size'];
+                if ($fontSize <= 0) continue;
+
+                $gap = $topFirst['tm']['f'] - $bottomFirst['tm']['f'];
+                if ($gap <= 0.5 || $gap > 2.0 * $fontSize) continue;
+
+                if (abs($topFirst['tm']['e'] - $bottomFirst['tm']['e']) > 1.5 * $fontSize) {
+                    continue;
+                }
+
+                $pairs[] = [end($topLine), $bottomLine[0]];
+            }
+        }
+
+        if (!isset($stats['cross_line_pairs_built'])) $stats['cross_line_pairs_built'] = 0;
+        $stats['cross_line_pairs_built'] += count($pairs);
+        return $pairs;
     }
 
     /**
