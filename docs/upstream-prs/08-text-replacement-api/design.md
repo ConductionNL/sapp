@@ -152,6 +152,86 @@ We don't try to make the SAPP-side API responsible for all-layer coverage; the c
 | Helvetica fallback renders wrong on a weird PDF reader | Low | Helvetica is a PDF base font; test against Adobe Acrobat, Firefox, Chrome, evince |
 | Substitution map keys that produce invalid placeholder bytes (control chars) crash the encoder | Low | Validate input substitutions: reject map values containing control characters or characters outside the Helvetica/WinAnsi range |
 
+## Producer compatibility — Collabora / LibreOffice (as-shipped)
+
+The initial implementation was validated against Word- and ReportLab-produced
+PDFs. Collabora Online / LibreOffice (`ODT → PDF export`) is a mainstream
+producer whose output shape exposed three independent no-op bugs: on a
+Collabora-exported document `replace_text_in_document` reported success while
+replacing **nothing** — the original text survived verbatim. All three are
+fixed; each is a generic PDF-mechanics correctness fix, not producer-specific
+special-casing.
+
+### PC1. Operator tokens delimited by a delimiter, not only whitespace
+
+`findNextOperator()` / `findNextAnyOperator()` accepted an operator token
+(`Tj`, `TJ`, `Tf`) only when it was surrounded by whitespace. LibreOffice packs
+operators directly against their operand delimiters with no separating
+whitespace, e.g.:
+
+```
+/F1 20 Tf[<01>2<02>-1<0302>]TJ
+```
+
+Here `Tf` is immediately followed by `[` and `TJ` is immediately preceded by
+`]`, so the whitespace-only test skipped **every** text-showing operator — 0 of
+35 `TJ` (and 0 of 35 `Tf`) were found, and the matcher had nothing to work on.
+
+PDF 1.7 §7.2.2 defines a token as delimited by whitespace **or** a delimiter
+character (`( ) < > [ ] { } / %`). Fix: accept a closing delimiter (`)`, `>`,
+`]`, `}`) immediately before an operator, and any delimiter/whitespace after it.
+`/` is deliberately excluded from the "before" set so a name like `/TJ` is not
+mistaken for the `TJ` operator. This is the root blocker — without it the CMap
+resolver and TJ flattener (PR #06/#07) never run.
+
+### PC2. `/Resources` and `/Font` as bare `N 0 R` indirect references
+
+The Helvetica-fallback injector (`injectFallbackFontResource`, D7) only handled
+`/Resources` and `/Font` as an inline dict or a `PDFValueReference`. LibreOffice
+emits them as bare `16 0 R` references, which SAPP's parser represents as a
+`PDFValueSimple`. That shape fell through the branch chain, so the code tried to
+write a `Font` entry onto a simple-value and read back `false`, then hit
+`method_exists(false, …)` — a fatal that only surfaced once PC1 made matching
+work (the injector runs only on a match).
+
+Fix: a small `indirectReferenceOid()` helper resolves both reference shapes
+(`PDFValueReference` and the bare `N 0 R` `PDFValueSimple`), mirroring the
+`/Contents` handling already present in `buildFontContext()`. Resolved
+resources/font dicts are cloned and promoted to page level so the injected
+`/F-fb-anonym` lands in a dict the page actually references (confirmed: output
+`Resources/Font = [F1, F2, F-fb-anonym]`).
+
+### PC3. Byte-slicing hex fragments across a match boundary
+
+`processTjArray` can split a fragment when a needle starts or ends in its
+interior, but it restricted this to `literal` fragments and bailed on `hex`
+fragments as `cid_split_mismatch`. LibreOffice draws text as `TJ` arrays of
+subset glyph codes in **hex** fragments (`<0A2602>` → `"nke"`), so any entity
+whose boundary landed inside such a fragment (e.g. a street name) was left
+unredacted — frequent for this producer, since fragments are multi-character.
+
+For a single-byte-CMap font the raw operand bytes map 1:1 to the resolved-text
+bytes, so a hex fragment is safely byte-sliceable at a resolved-text offset. Fix:
+drop the `literal`-only restriction and rely on the existing `strlen(bytes) ===
+strlen(resolvedText)` guard (which already proves the 1:1 mapping); multi-byte
+CID codes and multi-byte UTF-8 glyphs (`é`, `€`, ligature CMap entries) fail that
+guard and still bail conservatively. The re-emitted head/tail fragments preserve
+their original `shape`, so hex head/tail render back as `<hex>` rather than being
+mis-emitted as literals.
+
+### Verification
+
+End-to-end against a Collabora-exported `aanslagbiljet` (Dutch municipal tax
+assessment): every detected entity — person, BSN, street address, e-mail,
+organisation — is removed from the content stream (re-extraction via
+smalot/pdfparser finds none of the originals) and replaced via the registered
+Helvetica fallback; `cid_split_mismatch` and `unmatched_needles` are both empty.
+
+> **Follow-up**: PC3 covers single-byte-CMap fonts (the LibreOffice/Word case).
+> True composite `Identity-H` CID fonts with multi-byte codes still bail to
+> `cid_split_mismatch` by design — splitting them safely needs CMap-aware
+> code-width arithmetic, a separate enhancement.
+
 ---
 
 > **Implementation note**: canonical contract + decision log + as-shipped notes live in `openspec/changes/feat-text-replacement-api/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/text-replacement/spec.md`). Key as-shipped facts: public method is `replace_text_in_document` (snake_case per upstream convention); Helvetica subset-font fallback q/Q-wraps placeholders the active font cannot encode (resource name `/F-fb-anonym`, collision-handled); 12-key diagnostic surface frozen and locked via `@phpstan-type ReplaceTextStats`; input validation rejects empty needles + placeholders containing control chars or `()\`.

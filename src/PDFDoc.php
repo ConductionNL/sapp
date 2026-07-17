@@ -262,6 +262,37 @@ class PDFDoc extends Buffer {
     }
 
     /**
+     * Resolve a value that may be an indirect reference to its target's value.
+     *
+     * Handles BOTH the `PDFValueReference` form and the `PDFValueSimple "N G R"`
+     * form: some producers emit `/Resources` or `/Font` as a bare "6 0 R" token
+     * parsed as a simple value rather than a reference object. The previous
+     * `is_a(..., PDFValueReference)` gates missed that form, leaving the dict
+     * unresolved (`get_keys()` === false) so the page's fonts were never
+     * collected — which left accented text (ë/ï/ü) resolved as raw WinAnsi
+     * bytes instead of UTF-8, so accented needles never matched. Returns the
+     * input unchanged when it is not an indirect reference.
+     *
+     * @param mixed $value A PDF value, possibly an indirect reference.
+     *
+     * @return mixed The referenced dictionary value, or $value unchanged.
+     */
+    private function resolveIndirectValue( $value ) {
+        if (!is_object($value) || !method_exists($value, 'get_object_referenced')) {
+            return $value;
+        }
+        $ref = $value->get_object_referenced();
+        if ($ref === false || is_array($ref)) {
+            return $value;
+        }
+        $obj = $this->get_indirect_object($value);
+        if (is_object($obj) && method_exists($obj, 'get_value')) {
+            return $obj->get_value();
+        }
+        return $value;
+    }
+
+    /**
      * Obtains an object from the document, usign the oid in the PDF document.
      * @param oid the oid of the object that is being retrieved
      * @param original if true and the object has been overwritten in this document, the object
@@ -934,11 +965,21 @@ class PDFDoc extends Buffer {
                     continue;
                 }
 
-                // Literal `/FlateDecode` only. The `/Fl` abbreviation and
-                // array-form chained filters are SKIPPED in this pass;
-                // chained-filter dispatch lands with upstream PRs #01-#05.
+                // Accept a single `/FlateDecode` filter AND chained filter
+                // arrays that include `/FlateDecode` (e.g.
+                // `[/ASCII85Decode /FlateDecode]`, as emitted by ReportLab and
+                // similar producers). `get_stream()` already decodes the full
+                // chain via `apply_filter_chain_decode`, and
+                // `PDFObject::set_stream($_, false)` re-encodes it via
+                // `apply_filter_chain_encode` preserving the `/Filter` shape, so
+                // the decode -> replace -> encode round-trip is symmetric for
+                // the standard filters (ASCII85Decode / ASCIIHexDecode /
+                // LZWDecode / RunLengthDecode). Streams whose chain SAPP cannot
+                // decode return a non-string below and are skipped; chains it
+                // cannot re-encode leave `set_stream` a no-op (fail-safe). The
+                // `/Fl` abbreviation is still not handled.
                 $filter = (string) $value['Filter'];
-                if ($filter !== '/FlateDecode') {
+                if (strpos($filter, '/FlateDecode') === false) {
                     continue;
                 }
 
@@ -1086,6 +1127,17 @@ class PDFDoc extends Buffer {
             }
             $pageValue['Resources'] = clone $resObj->get_value();
             $resources = $pageValue['Resources'];
+        } elseif (($resourcesRefOid = $this->indirectReferenceOid($resources)) !== null) {
+            // /Resources is a bare `N 0 R` reference stored as a
+            // PDFValueSimple (the shape LibreOffice/Collabora emit; cf. the
+            // /Contents handling in buildFontContext()). Resolve, deep-copy,
+            // attach to page - same rationale as the PDFValueReference branch.
+            $resObj = $this->get_object($resourcesRefOid);
+            if (!is_object($resObj) || !method_exists($resObj, 'get_value')) {
+                return null;
+            }
+            $pageValue['Resources'] = clone $resObj->get_value();
+            $resources = $pageValue['Resources'];
         }
 
         // Resolve the Font sub-dict.
@@ -1095,6 +1147,14 @@ class PDFDoc extends Buffer {
             $fontDict = $resources['Font'];
         } elseif (is_a($fontDict, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
             $fontDictObj = $this->get_indirect_object($fontDict);
+            if (!is_object($fontDictObj) || !method_exists($fontDictObj, 'get_value')) {
+                return null;
+            }
+            $resources['Font'] = clone $fontDictObj->get_value();
+            $fontDict = $resources['Font'];
+        } elseif (($fontDictRefOid = $this->indirectReferenceOid($fontDict)) !== null) {
+            // /Font is a bare `N 0 R` reference (LibreOffice/Collabora shape).
+            $fontDictObj = $this->get_object($fontDictRefOid);
             if (!is_object($fontDictObj) || !method_exists($fontDictObj, 'get_value')) {
                 return null;
             }
@@ -1135,6 +1195,38 @@ class PDFDoc extends Buffer {
 
         $this->_fallback_font_injected[$pageOid] = '/' . $name;
         return '/' . $name;
+    }
+
+    /**
+     * Resolve an indirect-reference value to the object id it points at, or
+     * null when $value is not an indirect reference.
+     *
+     * Accepts both a PDFValueReference and the bare `N 0 R` PDFValueSimple
+     * shape that LibreOffice/Collabora (and others) emit for /Resources,
+     * /Font and similar entries - mirroring the resolution buildFontContext()
+     * already performs for /Contents.
+     *
+     * @param mixed $value Candidate value from a dictionary.
+     *
+     * @return int|null Referenced object id, or null when not a reference.
+     */
+    private function indirectReferenceOid($value) {
+        if (!is_object($value) || !method_exists($value, 'get_object_referenced')) {
+            return null;
+        }
+        $ref = $value->get_object_referenced();
+        if (is_int($ref)) {
+            return $ref;
+        }
+        if (is_string($ref) && ctype_digit($ref)) {
+            return (int) $ref;
+        }
+        if (is_array($ref) && count($ref) === 1
+            && (is_int($ref[0]) || (is_string($ref[0]) && ctype_digit($ref[0])))
+        ) {
+            return (int) $ref[0];
+        }
+        return null;
     }
 
     /**
@@ -1540,6 +1632,8 @@ class PDFDoc extends Buffer {
                 // byte slice below doesn't cover.
                 $startHeadBytes = '';
                 $endTailBytes = '';
+                $startFragShape = 'literal';
+                $endFragShape = 'literal';
                 $accum = 0;
                 $splitMismatch = false;
                 foreach ($fragmentIndices as $fragIdx) {
@@ -1550,19 +1644,23 @@ class PDFDoc extends Buffer {
                     if ($fragStart === $matchPos) {
                         $startFragIdx = $fragIdx;
                     } elseif ($fragStart < $matchPos && $fragEnd > $matchPos) {
-                        // Match start interior to this fragment.
-                        if ($entry['shape'] !== 'literal'
-                            || strlen($entry['bytes']) !== strlen($fragText)) {
-                            // Hex shape, or simple-font encoding where
-                            // raw bytes don't map 1:1 to resolved bytes
-                            // (multi-byte UTF-8 codepoints, ligature
-                            // CMap entries). Conservative bail.
+                        // Match start interior to this fragment. Byte-sliceable
+                        // when the raw operand bytes map 1:1 to the resolved-text
+                        // bytes (strlen equal) - true for literal fragments AND
+                        // for hex fragments whose font uses single-byte codes
+                        // resolving to single-byte (ASCII) characters (the
+                        // LibreOffice/Carlito case). Multi-byte CID codes or
+                        // multi-byte UTF-8 glyphs (é, €, ligature CMap entries)
+                        // fail the length test and bail conservatively, since a
+                        // raw byte slice would cut a code/codepoint in half.
+                        if (strlen($entry['bytes']) !== strlen($fragText)) {
                             $stats['cid_split_mismatch'][$oid][$needle] = $fragStart;
                             $splitMismatch = true;
                             break;
                         }
                         $headLen = $matchPos - $fragStart;
                         $startHeadBytes = substr($entry['bytes'], 0, $headLen);
+                        $startFragShape = $entry['shape'];
                         // Truncate the start fragment in-place to the
                         // matched suffix; the head bytes will be re-
                         // inserted as a new entry during the splice.
@@ -1584,14 +1682,17 @@ class PDFDoc extends Buffer {
                         $effectiveFragText = $startFragIdx === $fragIdx
                             ? substr($fragText, $matchPos - $fragStart)
                             : $fragText;
-                        if ($entryNow['shape'] !== 'literal'
-                            || strlen($effectiveBytes) !== strlen($effectiveFragText)) {
+                        // Same 1:1 byte-mapping rule as the interior-start
+                        // branch, so hex fragments with single-byte ASCII codes
+                        // are sliceable; multi-byte codes/codepoints still bail.
+                        if (strlen($effectiveBytes) !== strlen($effectiveFragText)) {
                             $stats['cid_split_mismatch'][$oid][$needle] = $fragEnd;
                             $splitMismatch = true;
                             break;
                         }
                         $matchedTailLen = $matchEnd - max($fragStart, $matchPos);
                         $endTailBytes = substr($effectiveBytes, $matchedTailLen);
+                        $endFragShape = $entryNow['shape'];
                         $entries[$fragIdx]['bytes'] = substr($effectiveBytes, 0, $matchedTailLen);
                         $endFragIdx = $fragIdx;
                         break;
@@ -1680,7 +1781,7 @@ class PDFDoc extends Buffer {
                             $newEntries[] = [
                                 'kind'  => 'text',
                                 'bytes' => $startHeadBytes,
-                                'shape' => 'literal',
+                                'shape' => $startFragShape,
                             ];
                         }
                         $newEntries[] = $placeholderEntry;
@@ -1691,7 +1792,7 @@ class PDFDoc extends Buffer {
                             $newEntries[] = [
                                 'kind'  => 'text',
                                 'bytes' => $endTailBytes,
-                                'shape' => 'literal',
+                                'shape' => $endFragShape,
                             ];
                         }
                     } elseif ($k > $endFragIdx) {
@@ -2020,16 +2121,17 @@ class PDFDoc extends Buffer {
 
             $innerPos = $btPos + 2;
             while ($innerPos < $etPos) {
-                $candidates = [];
-                foreach (['Tj', 'TJ', 'Tf', 'Tm'] as $op) {
-                    $opPos = $this->findNextOperator($stream, $innerPos, $op);
-                    if ($opPos >= 0 && $opPos < $etPos) {
-                        $candidates[] = [$opPos, $op];
-                    }
-                }
-                if (count($candidates) === 0) break;
-                usort($candidates, function ($a, $b) { return $a[0] - $b[0]; });
-                [$opPos, $opName] = $candidates[0];
+                // Single forward scan for the NEXT operator of any tracked
+                // type. The previous approach called findNextOperator() once
+                // per type (Tj/TJ/Tf/Tm) every step — and a type absent from
+                // the rest of the block scanned to its next occurrence
+                // anywhere ahead, making the parse O(n^2) per stream (the
+                // dominant cost of replace_text_in_document on large PDFs).
+                // findNextAnyOperator advances only to the next operator, so
+                // the per-block scan is linear. Behaviour is identical: the
+                // old code already picked the earliest-position candidate.
+                [$opPos, $opName] = $this->findNextAnyOperator($stream, $innerPos, ['Tj', 'TJ', 'Tf', 'Tm']);
+                if ($opPos < 0 || $opPos >= $etPos) break;
 
                 if ($opName === 'Tf') {
                     $windowStart = max($innerPos, $opPos - 64);
@@ -2688,10 +2790,75 @@ class PDFDoc extends Buffer {
                         continue;
                     }
 
-                    // v1 restriction: start op must be last in its block,
-                    // end op must be first in its block.
                     $startBlock = $blocks[$startEntry['block_idx']];
                     $endBlock   = $blocks[$endEntry['block_idx']];
+
+                    // Per-glyph (Skia / Google-Docs / PDF.js) shape: each
+                    // WORD is its own BT/ET block and each GLYPH its own
+                    // Tj, so a multi-word needle consumes whole
+                    // intervening blocks and ENDS at the LAST op of the
+                    // end block — the opposite alignment from the
+                    // tagged-PDF span case the v1 path below handles
+                    // (start-last / end-first). Detect a whole-block
+                    // consumption (the match ends exactly at the tail of
+                    // the end block's last op, no trailing suffix) and
+                    // splice the entire block span with a single
+                    // placeholder. Each block re-establishes its own
+                    // BT/Tm, so dropping the consumed blocks leaves later
+                    // text unaffected.
+                    $endOps           = $endBlock['operators'];
+                    $endOpResolvedLen = strlen($endOps[$endEntry['op_idx']]['resolved_text']);
+                    // The match must end on a clean glyph boundary (whole
+                    // last glyph consumed). What may follow within the end
+                    // block is only trailing punctuation/whitespace glued
+                    // to the word ("Advocaten,", "5566,", "K,") — that
+                    // gets consumed with the block (a trailing comma is
+                    // dropped, which beats leaking the entity). A trailing
+                    // LETTER/DIGIT means the needle is a prefix of a longer
+                    // token (e.g. "Jan" in "Janssen"); the punctuation-only
+                    // guard rejects that so we never over-redact.
+                    $endsOnGlyphBoundary = ($matchEnd - $endEntry['text_start']) === $endOpResolvedLen;
+                    $endTrailing = '';
+                    for ($ti = $endEntry['op_idx'] + 1; $ti < count($endOps); $ti++) {
+                        $endTrailing .= $endOps[$ti]['resolved_text'];
+                    }
+                    $endAtBlockTail = $endsOnGlyphBoundary
+                        && ($endTrailing === '' || preg_match('/^[\s\p{P}]+$/u', $endTrailing) === 1);
+                    // Gate on the per-glyph signature (a boundary block
+                    // with more than one operator). Pure one-op-per-block
+                    // spans — the tagged-PDF /Span case — keep using the
+                    // proven v1 path below, which already handles them
+                    // correctly (their single op is both first and last).
+                    // This keeps the new path strictly additive: it only
+                    // engages for the Skia/Google-Docs glyph-split layout
+                    // the v1 path cannot match.
+                    $isPerGlyphSpan = count($startBlock['operators']) > 1
+                        || count($endOps) > 1;
+                    if ($endAtBlockTail === true && $isPerGlyphSpan === true) {
+                        $edit = $this->buildWholeBlockSpanEdit(
+                            $stream, $startBlock, $startEntry['op_idx'],
+                            $matchPos - $startEntry['text_start'],
+                            $endBlock, $placeholder, $pageFonts, $pageOid, $stats
+                        );
+                        if ($edit !== null) {
+                            $edits[] = $edit;
+                            if (!isset($stats['replacements_per_needle'][$needle])) {
+                                $stats['replacements_per_needle'][$needle] = 0;
+                            }
+                            $stats['replacements_per_needle'][$needle]++;
+                            if (!isset($stats['cross_block_matches'])) {
+                                $stats['cross_block_matches'] = 0;
+                            }
+                            $stats['cross_block_matches']++;
+                            $searchFrom = $matchEnd;
+                            continue;
+                        }
+                        // Couldn't build (mid-glyph start / no fallback);
+                        // fall through to the v1 path as a best effort.
+                    }
+
+                    // v1 restriction: start op must be last in its block,
+                    // end op must be first in its block.
                     if ($startEntry['op_idx'] !== count($startBlock['operators']) - 1
                         || $endEntry['op_idx'] !== 0) {
                         if (!isset($stats['cross_block_skipped_multi_op_block'])) {
@@ -2782,7 +2949,14 @@ class PDFDoc extends Buffer {
             if (count($b['operators']) === 0) continue;
             if ($b['font_name'] === null) continue;
             if (abs($b['tm']['b']) > 0.001 || abs($b['tm']['c']) > 0.001) continue;
-            if ($b['tm']['a'] <= 0 || $b['tm']['d'] <= 0) continue;
+            // Reject only a DEGENERATE (near-zero) scale. A negative
+            // scale is a legitimate axis flip: Skia / Google-Docs /
+            // PDF.js emit text under a vertical flip (d = -1, top-left
+            // origin). The old `<= 0` test rejected those, leaving every
+            // block of such a document ineligible — which built zero
+            // logical lines and silently disabled all cross-block and
+            // cross-line matching (so multi-word needles never matched).
+            if (abs($b['tm']['a']) < 0.001 || abs($b['tm']['d']) < 0.001) continue;
             $eligible[] = $idx;
         }
 
@@ -2958,6 +3132,82 @@ class PDFDoc extends Buffer {
         return [
             'start'       => $startOp['operand_start'],
             'end'         => $endOp['op_offset'] + 2,
+            'replacement' => implode(' ', $parts),
+        ];
+    }
+
+    /**
+     * Build a whole-block-span edit for the per-glyph (Skia /
+     * Google-Docs / PDF.js) layout where each word is its own BT/ET
+     * block and each glyph its own Tj. A multi-word needle there
+     * consumes whole intervening blocks and ends at the last glyph of
+     * the end block, so the splice replaces the entire byte range
+     * `[startBlock.bt_offset, endBlock.et_offset+2]` with a single
+     * placeholder.
+     *
+     * The replacement re-emits the start block's bytes from `BT` up to
+     * (but not including) `startOp`'s operand. That preserves the
+     * block's `Tf`/`Tm`, the `Td` that positions `startOp`, AND any
+     * prefix glyph-ops before the match (each a complete `<...> Tj`
+     * with its own `Td`) verbatim — so the placeholder lands exactly
+     * where the matched text began. The fallback font renders the
+     * placeholder (the subset Identity-H font can't). Everything from
+     * `startOp`'s glyph through the end block's `ET` is dropped; each
+     * surviving block re-establishes its own `BT`/`Tm`, so later text
+     * is unaffected.
+     *
+     * Returns null when the splice can't safely run: a mid-glyph start
+     * (the relative-`Td` advance can't be split without per-glyph
+     * metrics), a missing page oid, or no fallback resource.
+     *
+     * @param string $stream          Decoded content stream bytes.
+     * @param array  $startBlock      Start BTBlock from parseContentStreamModel.
+     * @param int    $startOpIdx      Index of the op where the match begins.
+     * @param int    $startInResolved Byte offset of the match start within startOp.resolved_text.
+     * @param array  $endBlock        End BTBlock (its ET closes the span).
+     * @param string $placeholder     Replacement text.
+     * @param array  $pageFonts       Font resource map for the page.
+     * @param ?int   $pageOid         Page object id (for fallback font injection).
+     * @param array  $stats           Diagnostic accumulator (by-ref).
+     *
+     * @return ?array{start:int,end:int,replacement:string}
+     */
+    private function buildWholeBlockSpanEdit(
+        string $stream, array $startBlock, int $startOpIdx, int $startInResolved,
+        array $endBlock, string $placeholder, array $pageFonts,
+        $pageOid, array &$stats
+    ): ?array {
+        if ($pageOid === null) return null;
+        // Only support a clean op-boundary start. Whole-word entities
+        // begin at a glyph boundary; a mid-glyph start would require
+        // splitting a relative-Td advance, which isn't safe without
+        // per-glyph metrics.
+        if ($startInResolved !== 0) return null;
+
+        $startOp = $startBlock['operators'][$startOpIdx];
+
+        $fallbackBytes = $this->encodeViaFallback($placeholder);
+        if ($fallbackBytes === null) return null;
+        $fallbackResource = $this->injectFallbackFontResource($pageOid);
+        if ($fallbackResource === null) return null;
+
+        // BT .. Tf .. Tm .. (prefix glyph ops) .. Td-positioning-startOp
+        $setup = substr(
+            $stream, $startBlock['bt_offset'],
+            $startOp['operand_start'] - $startBlock['bt_offset']
+        );
+
+        $parts = [];
+        $parts[] = $setup;
+        $parts[] = $fallbackResource . ' 10 Tf ('
+            . $this->escapePdfLiteral($fallbackBytes) . ') Tj';
+        $parts[] = 'ET';
+
+        $stats['subset_font_fallbacks_used']++;
+
+        return [
+            'start'       => $startBlock['bt_offset'],
+            'end'         => $endBlock['et_offset'] + 2,
             'replacement' => implode(' ', $parts),
         ];
     }
@@ -3212,7 +3462,14 @@ class PDFDoc extends Buffer {
             if (count($b['operators']) === 0) continue;
             if ($b['font_name'] === null) continue;
             if (abs($b['tm']['b']) > 0.001 || abs($b['tm']['c']) > 0.001) continue;
-            if ($b['tm']['a'] <= 0 || $b['tm']['d'] <= 0) continue;
+            // Reject only a DEGENERATE (near-zero) scale. A negative
+            // scale is a legitimate axis flip: Skia / Google-Docs /
+            // PDF.js emit text under a vertical flip (d = -1, top-left
+            // origin). The old `<= 0` test rejected those, leaving every
+            // block of such a document ineligible — which built zero
+            // logical lines and silently disabled all cross-block and
+            // cross-line matching (so multi-word needles never matched).
+            if (abs($b['tm']['a']) < 0.001 || abs($b['tm']['d']) < 0.001) continue;
             $eligible[] = $idx;
         }
 
@@ -3400,26 +3657,23 @@ class PDFDoc extends Buffer {
         }
 
         // Resources can be an inline dict or a reference; resolve.
-        if (is_a($resources, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
-            $resObj = $this->get_indirect_object($resources);
-            if (is_object($resObj) && method_exists($resObj, 'get_value')) {
-                $resources = $resObj->get_value();
-            }
-        }
+        $resources = $this->resolveIndirectValue($resources);
         if (!isset($resources['Font'])) return $result;
 
-        $fontDict = $resources['Font'];
-        if (is_a($fontDict, 'ddn\\sapp\\pdfvalue\\PDFValueReference')) {
-            $fontDictObj = $this->get_indirect_object($fontDict);
-            if (is_object($fontDictObj) && method_exists($fontDictObj, 'get_value')) {
-                $fontDict = $fontDictObj->get_value();
-            }
-        }
+        $fontDict = $this->resolveIndirectValue($resources['Font']);
 
         // PDFValueObject implements ArrayAccess; iterate its keys.
         if (method_exists($fontDict, 'get_keys')) {
             $keys = $fontDict->get_keys();
         } else {
+            return $result;
+        }
+
+        // `get_keys()` can return false (e.g. an empty/unparsable /Font dict on
+        // some chained-filter producers) — guard so the page simply contributes
+        // no per-page fonts (the caller falls back to the document-wide font set)
+        // instead of emitting a `foreach() argument must be of type array` warning.
+        if (!is_array($keys)) {
             return $result;
         }
 
@@ -3460,9 +3714,18 @@ class PDFDoc extends Buffer {
         $encodingDictUnhandled = null;
         if (isset($fontValue['Encoding'])) {
             $encodingValue = $fontValue['Encoding'];
+            // Only an inline dictionary (`/BaseEncoding` + `/Differences`) is
+            // "unhandled". A NAMED encoding (`/Identity-H`, `/WinAnsiEncoding`,
+            // …) must route to forName() below. get_keys() returns `false` for
+            // a name value (PDFValueType) and `[]`/array for a dict, so we MUST
+            // guard with is_array() — `false !== []` is true and would wrongly
+            // flag named encodings (e.g. Identity-H from Google Docs/Skia) as an
+            // unhandled dict, skip the ToUnicode CMap, and replace nothing.
+            $encodingKeys = (is_object($encodingValue) && method_exists($encodingValue, 'get_keys'))
+                ? $encodingValue->get_keys()
+                : null;
             if (is_a($encodingValue, 'ddn\\sapp\\pdfvalue\\PDFValueObject')
-                || (is_object($encodingValue) && method_exists($encodingValue, 'get_keys')
-                    && $encodingValue->get_keys() !== [])) {
+                || (is_array($encodingKeys) && $encodingKeys !== [])) {
                 // Inline dict shape. Best-effort honour `/BaseEncoding`.
                 $encodingHandled = false;
                 $encodingDictUnhandled = $baseFont;
@@ -3579,7 +3842,20 @@ class PDFDoc extends Buffer {
                 $before = $i === 0 ? ' ' : $stream[$i - 1];
                 $afterPos = $i + $opLen;
                 $after = $afterPos >= $len ? ' ' : $stream[$afterPos];
-                if (preg_match('/\s/', $before) && ($afterPos === $len || preg_match('/\s/', $after))) {
+                // PDF 1.7 §7.2.2: an operator token is delimited by whitespace
+                // OR by a delimiter character. LibreOffice/Collabora emit
+                // `]TJ` / `>Tj` / `Tf[` with NO whitespace between the operator
+                // and the adjacent operand delimiter, so a whitespace-only
+                // boundary test misses every such operator. Accept a closing
+                // delimiter ()>]}) before the token - but NOT `/`, which would
+                // make a name like `/TJ` look like an operator. After the token,
+                // any delimiter or whitespace is a valid boundary.
+                $beforeOk = preg_match('/\s/', $before) === 1
+                    || strpos(')>]}', $before) !== false;
+                $afterOk = $afterPos === $len
+                    || preg_match('/\s/', $after) === 1
+                    || strpos('()<>[]{}/%', $after) !== false;
+                if ($beforeOk && $afterOk) {
                     return $i;
                 }
             }
@@ -3587,6 +3863,96 @@ class PDFDoc extends Buffer {
             $i++;
         }
         return -1;
+    }
+
+    /**
+     * Like {@see findNextOperator} but matches the EARLIEST occurrence of any
+     * operator in $ops with a single forward scan, returning [offset, op].
+     *
+     * Used by parseContentStreamModel's inner loop to avoid scanning the
+     * stream once per operator type at every step (which is O(n^2) per
+     * stream). Shares the exact string-state-aware tokenizer so phantom
+     * operators inside `(...)` / `<...>` / comments are ignored. Returns
+     * [-1, null] when no operator in $ops is found (or on unterminated hex).
+     *
+     * @param string   $stream Decoded content stream.
+     * @param int      $start  Byte offset to scan from.
+     * @param string[] $ops    Operator tokens to look for (e.g. ['Tj','TJ','Tf','Tm']).
+     *
+     * @return array{0:int,1:?string} [offset, matched-op] or [-1, null].
+     */
+    private function findNextAnyOperator($stream, $start, array $ops) {
+        $len = strlen($stream);
+        $i = $start;
+
+        while ($i < $len) {
+            $c = $stream[$i];
+
+            // Skip PDF comments (`%` to end-of-line).
+            if ($c === '%') {
+                $i++;
+                while ($i < $len && $stream[$i] !== "\n" && $stream[$i] !== "\r") {
+                    $i++;
+                }
+                continue;
+            }
+
+            // Skip literal strings `(...)` with backslash escapes + nesting.
+            if ($c === '(') {
+                $depth = 1;
+                $i++;
+                while ($i < $len && $depth > 0) {
+                    $cc = $stream[$i];
+                    if ($cc === '\\') {
+                        $i += 2;
+                        continue;
+                    }
+                    if ($cc === '(') {
+                        $depth++;
+                    } elseif ($cc === ')') {
+                        $depth--;
+                    }
+                    $i++;
+                }
+                continue;
+            }
+
+            // Skip hex strings `<...>` (but not `<<` dict delimiters).
+            if ($c === '<' && $i + 1 < $len && $stream[$i + 1] !== '<') {
+                $closing = strpos($stream, '>', $i + 1);
+                if ($closing === false) {
+                    return [-1, null];
+                }
+                $i = $closing + 1;
+                continue;
+            }
+
+            // Token start must follow whitespace (or BOF). At most one of the
+            // distinct two-char ops can match at a given position.
+            $before = $i === 0 ? ' ' : $stream[$i - 1];
+            // Same delimiter-aware boundary rule as findNextOperator(): accept a
+            // closing delimiter ()>]}) before the operator so `]TJ` / `>Tj`
+            // (LibreOffice/Collabora output) is recognised, but not `/` (a name
+            // like `/TJ` is not an operator).
+            if (preg_match('/\s/', $before) === 1 || strpos(')>]}', $before) !== false) {
+                foreach ($ops as $op) {
+                    $opLen = strlen($op);
+                    if ($i + $opLen <= $len && substr_compare($stream, $op, $i, $opLen) === 0) {
+                        $afterPos = $i + $opLen;
+                        $after = $afterPos >= $len ? ' ' : $stream[$afterPos];
+                        if ($afterPos === $len
+                            || preg_match('/\s/', $after) === 1
+                            || strpos('()<>[]{}/%', $after) !== false) {
+                            return [$i, $op];
+                        }
+                    }
+                }
+            }
+
+            $i++;
+        }
+
+        return [-1, null];
     }
 
     /**

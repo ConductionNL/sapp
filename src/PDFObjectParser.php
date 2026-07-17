@@ -172,6 +172,21 @@
          */
         public function nexttoken() {
             [ $this->_t, $this->_tt ] = $this->token();
+
+            // PDF comments (`%` to end-of-line) are equivalent to whitespace
+            // everywhere outside strings and stream data, so they may legally
+            // appear between dictionary entries, list elements, etc. Skip them
+            // transparently here so every parse context tolerates them — e.g.
+            // ReportLab writes a "% ... -- digest (opensource)" line INSIDE the
+            // trailer dictionary, which previously made _parse_obj() throw
+            // "Invalid token" and PDFDoc::from_string() return false.
+            // Strings/hex-strings/streams are their own token types (read via
+            // dedicated routines, not the comment tokenizer), so they are
+            // unaffected.
+            while ($this->_tt === self::T_COMMENT) {
+                [ $this->_t, $this->_tt ] = $this->token();
+            }
+
             return $this->_t;
         }
 
