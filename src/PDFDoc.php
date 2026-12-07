@@ -1653,12 +1653,16 @@ class PDFDoc extends Buffer {
                         // multi-byte UTF-8 glyphs (é, €, ligature CMap entries)
                         // fail the length test and bail conservatively, since a
                         // raw byte slice would cut a code/codepoint in half.
-                        if (strlen($entry['bytes']) !== strlen($fragText)) {
+                        // A multi-byte code fragment (an Identity-H CID text
+                        // layer such as Tesseract's) is split at the code
+                        // boundary the match starts on; a match starting inside
+                        // one code still bails.
+                        $headLen = $this->operandByteOffsetAt($entry['bytes'], $fontInfo, $matchPos - $fragStart);
+                        if ($headLen < 0) {
                             $stats['cid_split_mismatch'][$oid][$needle] = $fragStart;
                             $splitMismatch = true;
                             break;
                         }
-                        $headLen = $matchPos - $fragStart;
                         $startHeadBytes = substr($entry['bytes'], 0, $headLen);
                         $startFragShape = $entry['shape'];
                         // Truncate the start fragment in-place to the
@@ -1685,12 +1689,13 @@ class PDFDoc extends Buffer {
                         // Same 1:1 byte-mapping rule as the interior-start
                         // branch, so hex fragments with single-byte ASCII codes
                         // are sliceable; multi-byte codes/codepoints still bail.
-                        if (strlen($effectiveBytes) !== strlen($effectiveFragText)) {
+                        // Same code-boundary rule as the interior-start branch.
+                        $matchedTailLen = $this->operandByteOffsetAt($effectiveBytes, $fontInfo, $matchEnd - max($fragStart, $matchPos));
+                        if ($matchedTailLen < 0 || $effectiveFragText === '') {
                             $stats['cid_split_mismatch'][$oid][$needle] = $fragEnd;
                             $splitMismatch = true;
                             break;
                         }
-                        $matchedTailLen = $matchEnd - max($fragStart, $matchPos);
                         $endTailBytes = substr($effectiveBytes, $matchedTailLen);
                         $endFragShape = $entryNow['shape'];
                         $entries[$fragIdx]['bytes'] = substr($effectiveBytes, 0, $matchedTailLen);
@@ -4041,6 +4046,42 @@ class PDFDoc extends Buffer {
             $bytes = $this->unescapePdfLiteral($literal);
             return [$openPos, $closingPos + 1, $bytes, 'literal'];
         }
+    }
+
+    /**
+     * Byte offset in an operand at which its resolved text reaches a text offset.
+     *
+     * Walks the operand code by code exactly as {@see resolveOperandToUnicode()}
+     * resolves it (fixed-width CIDs for Identity-H / -V, one byte otherwise) and
+     * answers the byte offset of the code boundary that lies at `$textOffset`
+     * bytes of resolved text. Lets a TJ fragment of multi-byte codes be split
+     * where a match starts or ends.
+     *
+     * @param string     $bytes      Raw operand bytes.
+     * @param array|null $info       Font info, as for resolveOperandToUnicode().
+     * @param int        $textOffset Offset in the resolved (UTF-8) text.
+     *
+     * @return int The byte offset; -1 when the text offset falls inside one code.
+     */
+    private function operandByteOffsetAt($bytes, $info, $textOffset) {
+        if ($textOffset <= 0) {
+            return $textOffset === 0 ? 0 : -1;
+        }
+        $width = 1;
+        if ($info !== null
+            && ($info['encoding']->isIdentityH() || $info['encoding']->isIdentityV())
+        ) {
+            if ($info['cmap'] === null) return -1;
+            $width = max(1, $info['cmap']->cidWidth() ?: 2);
+        }
+        $accum = 0;
+        $len = strlen($bytes);
+        for ($i = 0; $i + $width <= $len; $i += $width) {
+            $accum += strlen($this->resolveOperandToUnicode(substr($bytes, $i, $width), 'hex', $info));
+            if ($accum === $textOffset) return $i + $width;
+            if ($accum > $textOffset) return -1;
+        }
+        return -1;
     }
 
     /**

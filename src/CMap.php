@@ -55,6 +55,18 @@ class CMap
     private $cidWidth = null;
 
     /**
+     * Contiguous bfrange entries wider than 256 codes, kept as rules and
+     * resolved on lookup instead of being expanded entry by entry. OCR
+     * engines (Tesseract's GlyphLessFont) map their whole text layer with
+     * one `<0000> <FFFF> <0000>` line; expanding it would cost 65K
+     * entries, dropping it left the text layer unreadable and unreplaceable.
+     * Each rule: [lo int, hi int, dstStart int, width bytes].
+     *
+     * @var list<array{0:int,1:int,2:int,3:int}>
+     */
+    private $wideRanges = [];
+
+    /**
      * Build a CMap by parsing a decoded /ToUnicode stream.
      *
      * @param string $bytes The raw decoded CMap stream content (after FlateDecode etc.).
@@ -75,7 +87,16 @@ class CMap
      * @return string Unicode string (NFC); empty if the CID is unknown.
      */
     public function cidToUnicode($cidBytes) {
-        return $this->reverse[$cidBytes] ?? '';
+        if (isset($this->reverse[$cidBytes])) {
+            return $this->reverse[$cidBytes];
+        }
+        foreach ($this->wideRanges as [$lo, $hi, $dstStart, $width]) {
+            if (strlen($cidBytes) !== $width) continue;
+            $cid = hexdec(bin2hex($cidBytes));
+            if ($cid < $lo || $cid > $hi) continue;
+            return $this->nfc($this->codepointToUnicode($dstStart + ($cid - $lo)));
+        }
+        return '';
     }
 
     /**
@@ -87,7 +108,22 @@ class CMap
      * @return string|null CID bytes; null when the font can't encode the codepoint.
      */
     public function unicodeToCid($unicode) {
-        return $this->forward[$unicode] ?? null;
+        if (isset($this->forward[$unicode])) {
+            return $this->forward[$unicode];
+        }
+        if ($this->wideRanges === [] || mb_strlen($unicode, 'UTF-8') !== 1) {
+            return null;
+        }
+        $codepoint = mb_ord($unicode, 'UTF-8');
+        if ($codepoint === false) {
+            return null;
+        }
+        foreach ($this->wideRanges as [$lo, $hi, $dstStart, $width]) {
+            $cid = $lo + ($codepoint - $dstStart);
+            if ($codepoint < $dstStart || $cid > $hi) continue;
+            return hex2bin(str_pad(dechex($cid), $width * 2, '0', STR_PAD_LEFT));
+        }
+        return null;
     }
 
     /**
@@ -106,7 +142,7 @@ class CMap
      * @return bool
      */
     public function isEmpty() {
-        return count($this->reverse) === 0;
+        return count($this->reverse) === 0 && $this->wideRanges === [];
     }
 
     /**
@@ -188,10 +224,18 @@ class CMap
             $cidWidth = strlen($loHex) / 2;  // bytes
 
             // Adobe Tech Note 5411 §1.4.5: a single bfrange MUST NOT
-            // span more than 256 codes. Reject larger ranges to bound
-            // memory use against malicious CMaps that would expand to
-            // (e.g.) 65K entries via `<0001> <FFFF> <0041>`.
+            // span more than 256 codes, but OCR text layers (Tesseract's
+            // GlyphLessFont: `<0000> <FFFF> <0000>`) do. Such a range is
+            // never expanded (that would cost up to 65K entries): a
+            // contiguous one is kept as one rule resolved on lookup, an
+            // array-form one is still skipped.
             if (($hiInt - $loInt) > 255) {
+                if ($contiguousDst !== '' && $hiInt >= $loInt && $cidWidth >= 1) {
+                    $this->wideRanges[] = [$loInt, $hiInt, hexdec($contiguousDst), (int) $cidWidth];
+                    if ($this->cidWidth === null) {
+                        $this->cidWidth = (int) $cidWidth;
+                    }
+                }
                 continue;
             }
 
